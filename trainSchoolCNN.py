@@ -14,58 +14,113 @@ Dense (10 units) + Softmax
     ↓
 Output
 '''
+import gzip
+import os
+import struct
+import sys
+import urllib.request
+
 import numpy as np
-from tensorflow.keras.datasets import mnist
+from PIL import Image
 
 
 input_shape = (28, 28)  # Grayscale images
 
-# Load MNIST handwritten digit images from Keras
-(_, _), (x_test, y_test) = mnist.load_data()
-sample_index = 0
-input_image = x_test[sample_index].astype(np.float32) / 255.0
-print("Using MNIST sample index", sample_index, "label", y_test[sample_index])
 
-conv_filters = (16,3,3)  # 16 filters, each of size 3x3
-conv_weights = np.random.randn(*conv_filters) * 0.1  # initialize conv filter weights
+def load_mnist_dataset():
+    try:
+        from tensorflow.keras.datasets import mnist as tf_mnist
 
-# create a sample input image and a 3x3 patch from it
+        return tf_mnist.load_data()
+    except Exception:
+        data_dir = os.path.join(os.getcwd(), "mnist_data")
+        os.makedirs(data_dir, exist_ok=True)
 
-conv_output = np.zeros((16, 26, 26))  # Output shape after convolution
-for i in range(16):
-    for j in range(26):  # 28 - 3 + 1 = 26 possible positions for the filter
-        for k in range(26):
-            input_patch = input_image[j:j+3, k:k+3]
-            filter_weights = conv_weights[i]
-            dot_product = np.sum(filter_weights * input_patch)
-            conv_output[i, j, k] = dot_product  # Store the result in the conv output
+        files = {
+            "train_images": "train-images-idx3-ubyte.gz",
+            "train_labels": "train-labels-idx1-ubyte.gz",
+            "test_images": "t10k-images-idx3-ubyte.gz",
+            "test_labels": "t10k-labels-idx1-ubyte.gz",
+        }
 
-# Max Pooling (2x2)
-pool_output = np.zeros((16, 13, 13))  # Output shape after pooling
-for i in range(16):
-    for j in range(13):  # 26 / 2 = 13 possible positions for the pooling window
-        for k in range(13):
-            pool_output[i, j, k] = np.max(conv_output[i, j*2:j*2+2, k*2:k*2+2])  # Max pooling
+        base_url = "https://storage.googleapis.com/cvdf-datasets/mnist/"
+        for filename in files.values():
+            local_path = os.path.join(data_dir, filename)
+            if not os.path.exists(local_path):
+                urllib.request.urlretrieve(base_url + filename, local_path)
 
-# Flatten the output
-flattened_output = pool_output.flatten()  # Shape will be (16*13*13,)
+        def _read_images(path):
+            with gzip.open(path, "rb") as handle:
+                data = handle.read()
+            magic, num_items, rows, cols = struct.unpack(">IIII", data[:16])
+            if magic != 2051:
+                raise ValueError(f"Unexpected magic number {magic} for images")
+            return np.frombuffer(data[16:], dtype=np.uint8).reshape(num_items, rows, cols)
 
-# Dense layer (32 units)
-dense_weights = np.random.randn(32, flattened_output.size) * 0.1  # Initialize dense layer weights
-dense_output = np.dot(dense_weights, flattened_output)  # Linear transformation
-# ReLU activation
-dense_output = np.maximum(0, dense_output)
-# Output layer (10 units)
-output_weights = np.random.randn(10, dense_output.size) * 0.1  # Initialize output layer weights
-output = np.dot(output_weights, dense_output)  # Linear transformation
-# Softmax activation
-exp_output = np.exp(output - np.max(output))  # For numerical stability
-softmax_output = exp_output / np.sum(exp_output)  # Softmax probabilities
-print("Softmax Output:", softmax_output)
+        def _read_labels(path):
+            with gzip.open(path, "rb") as handle:
+                data = handle.read()
+            magic, num_items = struct.unpack(">II", data[:8])
+            if magic != 2049:
+                raise ValueError(f"Unexpected magic number {magic} for labels")
+            return np.frombuffer(data[8:], dtype=np.uint8)
 
-#lLoss calculation (cross-entropy)
-true_label = np.array([0, 0, 0, 0, 0, 0, 0, 0, 0, 1])  # Example true label (one-hot encoded)
-loss = -np.sum(true_label * np.log(softmax_output + 1e-10))  # Cross-entropy loss
-print("Cross-Entropy Loss:", loss)
+        x_train = _read_images(os.path.join(data_dir, files["train_images"]))
+        y_train = _read_labels(os.path.join(data_dir, files["train_labels"]))
+        x_test = _read_images(os.path.join(data_dir, files["test_images"]))
+        y_test = _read_labels(os.path.join(data_dir, files["test_labels"]))
+        return (x_train, y_train), (x_test, y_test)
+
+
+
+def run_forward_only_session(sample_index=0, seed=42):
+    (_, _), (x_test, y_test) = load_mnist_dataset()
+    input_image = x_test[sample_index].astype(np.float32) / 255.0
+
+    np.random.seed(seed)
+    true_digit = int(y_test[sample_index])
+    print("Forward-only session (no backprop)")
+    print("Using MNIST sample index", sample_index)
+    print("Actual digit in the image:", true_digit)
+
+    conv_weights = np.random.randn(16, 3, 3) * 0.1
+
+    conv_output = np.zeros((16, 26, 26), dtype=np.float32)
+    for i in range(16):
+        for j in range(26):
+            for k in range(26):
+                input_patch = input_image[j:j + 3, k:k + 3]
+                conv_output[i, j, k] = np.sum(conv_weights[i] * input_patch)
+
+    pool_output = np.zeros((16, 13, 13), dtype=np.float32)
+    for i in range(16):
+        for j in range(13):
+            for k in range(13):
+                pool_output[i, j, k] = np.max(conv_output[i, j * 2:j * 2 + 2, k * 2:k * 2 + 2])
+
+    flattened_output = pool_output.flatten()
+
+    dense_weights = np.random.randn(32, flattened_output.size) * 0.1
+    dense_output = np.dot(dense_weights, flattened_output)
+    dense_output = np.maximum(0, dense_output)
+
+    output_weights = np.random.randn(10, dense_output.size) * 0.1
+    output = np.dot(output_weights, dense_output)
+    exp_output = np.exp(output - np.max(output))
+    softmax_output = exp_output / np.sum(exp_output)
+    predicted_digit = int(np.argmax(softmax_output))
+
+    true_label = np.zeros(10, dtype=np.float32)
+    true_label[true_digit] = 1.0
+
+    brier_score = np.mean((softmax_output - true_label) ** 2)
+    print("Predicted digit:", predicted_digit)
+    print("Softmax Output:", softmax_output)
+    print("True Label (One-hot):", true_label)
+    print("Brier Score:", brier_score)
+
+
+if __name__ == "__main__":
+    run_forward_only_session()
 
 

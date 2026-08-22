@@ -29,14 +29,28 @@ max_absence = max(absences + test_absences)
 max_prev = max(previous_grade + test_previous_grade)
 lr = 0.001
 
+class weight:
+    def __init__(self, value):
+        self.weight = value
+        self.updated_weight = value
+        self.error = 0
+
+    def update(self, error, input_value):
+        self.error = error
+        self.updated_weight = self.weight - lr * error * input_value
+
+    def set_new_weight(self):
+        self.weight = self.updated_weight
+
 class neuron:
     def __init__(self, weights, bias):
-        self.weights = weights
+        self.weights = [weight(value) for value in weights]
         self.bias = bias
         self.output = 0
+        self.error = 0
 
     def feedforward(self, inputs):
-        total = np.dot(self.weights, inputs) + self.bias
+        total = np.dot([connection.weight for connection in self.weights], inputs) + self.bias
         self.input_sum = total
         self.output = sigmoid(total)
         return self.output
@@ -49,7 +63,7 @@ def sigmoid_derivative(x):
     return sig * (1 - sig)
 
 net = [
-    [0, 0, 0], # input layer placeholder
+    [0, 0, 0], # input layer placeholder 
     [neuron(list(np.random.uniform(-0.5, 0.5, 3)), float(np.random.uniform(-0.5, 0.5))),
      neuron(list(np.random.uniform(-0.5, 0.5, 3)), float(np.random.uniform(-0.5, 0.5))),
      neuron(list(np.random.uniform(-0.5, 0.5, 3)), float(np.random.uniform(-0.5, 0.5))),
@@ -63,22 +77,25 @@ def print_weights(network):
         print(f"Layer {layer_idx}:")
         for neuron_idx, n in enumerate(layer):
             if hasattr(n, 'weights'):
-                print(f"  Neuron {neuron_idx}: weights={n.weights}, bias={n.bias}")
+                print(f"  Neuron {neuron_idx}: weights={[connection.weight for connection in n.weights]}, bias={n.bias}")
             else:
                 print(f"  Item {neuron_idx}: {n}")
+
+
 def main():
     total_error = 0.0
     max_accuracy = 0.0
     train_correct = 0
     train_count = 0
     print_weights(net)
-    for i in range(10000000):
+    for i in range(1000000):
         target = binary_results[i % len(binary_results)]
         # use normalized raw inputs (don't apply sigmoid to inputs)
-        net[0] = [study_hours[i % len(study_hours)],
-              absences[i % len(absences)],
-              previous_grade[i % len(previous_grade)]]
+        net[0] = [study_hours[i % len(study_hours)] / max_study,
+              absences[i % len(absences)] / max_absence,
+              previous_grade[i % len(previous_grade)]/max_prev]
         # feedforward
+        '''
         net[1][0].feedforward(net[0])
         net[1][1].feedforward(net[0])
         net[1][2].feedforward(net[0])
@@ -86,6 +103,14 @@ def main():
         net[2][0].feedforward([net[1][0].output, net[1][1].output, net[1][2].output, net[1][3].output])
         net[2][1].feedforward([net[1][0].output, net[1][1].output, net[1][2].output, net[1][3].output])
         net[3][0].feedforward([net[2][0].output, net[2][1].output])
+        '''
+        ## this is at the same time as the above three lines, but more general for any number of layers and neurons
+        for k in range(len(net[1])):
+            net[1][k].feedforward(net[0])
+
+        for k in range(2, len(net)):
+            for j in range(len(net[k])):
+                net[k][j].feedforward([neuron.output for neuron in net[k-1]])
 
         # calculate the error
         #error = (net[3][0].output - target) ** 2
@@ -99,37 +124,62 @@ def main():
 
         # backpropagation
         #d_error_d_output = 2 * (net[3][0].output - target)
-        d_error_d_output =  (net[3][0].output - target) / net[3][0].output * (1 - net[3][0].output)  # derivative of BCE with sigmoid output
+        d_error_d_output =  (net[3][0].output - target) / (net[3][0].output * (1 - net[3][0].output) + 1e-15)  # derivative of BCE with sigmoid output
         d_output_d_input = sigmoid_derivative(net[3][0].input_sum)
         d_error_d_input = d_error_d_output * d_output_d_input
 
         for j in range(2):
-            net[3][0].weights[j] -= lr * d_error_d_input * net[2][j].output
+            net[3][0].weights[j].update(d_error_d_input, net[2][j].output)
         net[3][0].bias -= lr * d_error_d_input
-        
+
+        for k in range(len(net) - 2, 0, -1):
+            for j in range(len(net[k])):
+                downstream_error = sum(
+                    net[k + 1][n].weights[j].weight *
+                    net[k + 1][n].weights[j].error
+                    for n in range(len(net[k + 1]))
+                )
+
+                delta = downstream_error * sigmoid_derivative(net[k][j].input_sum)
+                net[k][j].error = delta
+
+                for m in range(len(net[k][j].weights)):
+                    net[k][j].weights[m].update(delta, net[k - 1][m].output)
+
+                net[k][j].bias -= lr * delta
+
+        # Commit staged weight updates.
+        for layer in net[1:]:
+            for current_neuron in layer:
+                for connection in current_neuron.weights:
+                    connection.set_new_weight()
+
+            
+
+        ''' MANUAL BACKPROPAGATION (for reference, not used in the current implementation)
         # backpropagate to hidden layer 2
-        d_error_d_hidden2_0 = d_error_d_input * net[3][0].weights[0]
-        d_error_d_hidden2_1 = d_error_d_input * net[3][0].weights[1]
-        d_hidden2_0_d_input = sigmoid_derivative(net[2][0].input_sum)
+        d_error_d_hidden2_0 = d_error_d_input * net[3][0].weights[0].weight #
+        d_error_d_hidden2_1 = d_error_d_input * net[3][0].weights[1].weight
+        d_hidden2_0_d_input = sigmoid_derivative(net[2][0].input_sum) #
         d_hidden2_1_d_input = sigmoid_derivative(net[2][1].input_sum)
-        d_error_d_input_hidden2_0 = d_error_d_hidden2_0 * d_hidden2_0_d_input
+        d_error_d_input_hidden2_0 = d_error_d_hidden2_0 * d_hidden2_0_d_input #
         d_error_d_input_hidden2_1 = d_error_d_hidden2_1 * d_hidden2_1_d_input
-        net[2][0].weights[0] -= lr * d_error_d_input_hidden2_0 * net[1][0].output
-        net[2][0].weights[1] -= lr * d_error_d_input_hidden2_0 * net[1][1].output
-        net[2][0].weights[2] -= lr * d_error_d_input_hidden2_0 * net[1][2].output
-        net[2][0].weights[3] -= lr * d_error_d_input_hidden2_0 * net[1][3].output
+        net[2][0].weights[0].update(d_error_d_input_hidden2_0, net[1][0].output) #
+        net[2][0].weights[1].update(d_error_d_input_hidden2_0, net[1][1].output)
+        net[2][0].weights[2].update(d_error_d_input_hidden2_0, net[1][2].output)
+        net[2][0].weights[3].update(d_error_d_input_hidden2_0, net[1][3].output)
         net[2][0].bias -= lr * d_error_d_input_hidden2_0
-        net[2][1].weights[0] -= lr * d_error_d_input_hidden2_1 * net[1][0].output
-        net[2][1].weights[1] -= lr * d_error_d_input_hidden2_1 * net[1][1].output
-        net[2][1].weights[2] -= lr * d_error_d_input_hidden2_1 * net[1][2].output
-        net[2][1].weights[3] -= lr * d_error_d_input_hidden2_1 * net[1][3].output
+        net[2][1].weights[0].update(d_error_d_input_hidden2_1, net[1][0].output)
+        net[2][1].weights[1].update(d_error_d_input_hidden2_1, net[1][1].output)
+        net[2][1].weights[2].update(d_error_d_input_hidden2_1, net[1][2].output)
+        net[2][1].weights[3].update(d_error_d_input_hidden2_1, net[1][3].output)
         net[2][1].bias -= lr * d_error_d_input_hidden2_1
         
         # backpropagate to hidden layer 1
-        d_error_d_hidden1_0 = d_error_d_input_hidden2_0 * net[2][0].weights[0] + d_error_d_input_hidden2_1 * net[2][1].weights[0]
-        d_error_d_hidden1_1 = d_error_d_input_hidden2_0 * net[2][0].weights[1] + d_error_d_input_hidden2_1 * net[2][1].weights[1]
-        d_error_d_hidden1_2 = d_error_d_input_hidden2_0 * net[2][0].weights[2] + d_error_d_input_hidden2_1 * net[2][1].weights[2]
-        d_error_d_hidden1_3 = d_error_d_input_hidden2_0 * net[2][0].weights[3] + d_error_d_input_hidden2_1 * net[2][1].weights[3]
+        d_error_d_hidden1_0 = d_error_d_input_hidden2_0 * net[2][0].weights[0].weight + d_error_d_input_hidden2_1 * net[2][1].weights[0].weight
+        d_error_d_hidden1_1 = d_error_d_input_hidden2_0 * net[2][0].weights[1].weight + d_error_d_input_hidden2_1 * net[2][1].weights[1].weight
+        d_error_d_hidden1_2 = d_error_d_input_hidden2_0 * net[2][0].weights[2].weight + d_error_d_input_hidden2_1 * net[2][1].weights[2].weight
+        d_error_d_hidden1_3 = d_error_d_input_hidden2_0 * net[2][0].weights[3].weight + d_error_d_input_hidden2_1 * net[2][1].weights[3].weight
         d_hidden1_0_d_input = sigmoid_derivative(net[1][0].input_sum)
         d_hidden1_1_d_input = sigmoid_derivative(net[1][1].input_sum)
         d_hidden1_2_d_input = sigmoid_derivative(net[1][2].input_sum)
@@ -141,15 +191,15 @@ def main():
 
         # update weights for hidden layer 1 (connections from input layer net[0])
         for j in range(3):
-            net[1][0].weights[j] -= lr * d_error_d_input_hidden1_0 * net[0][j]
-            net[1][1].weights[j] -= lr * d_error_d_input_hidden1_1 * net[0][j]
-            net[1][2].weights[j] -= lr * d_error_d_input_hidden1_2 * net[0][j]
-            net[1][3].weights[j] -= lr * d_error_d_input_hidden1_3 * net[0][j]
+            net[1][0].weights[j].update(d_error_d_input_hidden1_0, net[0][j])
+            net[1][1].weights[j].update(d_error_d_input_hidden1_1, net[0][j])
+            net[1][2].weights[j].update(d_error_d_input_hidden1_2, net[0][j])
+            net[1][3].weights[j].update(d_error_d_input_hidden1_3, net[0][j])
         net[1][0].bias -= lr * d_error_d_input_hidden1_0
         net[1][1].bias -= lr * d_error_d_input_hidden1_1
         net[1][2].bias -= lr * d_error_d_input_hidden1_2
         net[1][3].bias -= lr * d_error_d_input_hidden1_3
-        
+        '''
         # update the weights and bias
 
         if i % 400 == 0:
@@ -162,9 +212,9 @@ def main():
                 correct = 0
                 for vi in range(0, total_samples):
                     target = binary_test_result[vi]
-                    inp = [test_study_hours[vi],
-                        test_absences[vi],
-                        test_previous_grade[vi]]
+                    inp = [test_study_hours[vi] / max_study,
+                        test_absences[vi] / max_absence,
+                        test_previous_grade[vi] / max_prev]
                     # feedforward
                     net[1][0].feedforward(inp)
                     net[1][1].feedforward(inp)
