@@ -55,6 +55,13 @@ class neuron:
         self.output = sigmoid(total)
         return self.output
 
+class input_neuron(neuron):
+    def __init__(self):
+        super().__init__([], 0)
+
+    def set_input(self, value):
+        self.output = value
+
 def sigmoid(x):
     return 1 / (1 + np.exp(-x))
 
@@ -63,7 +70,7 @@ def sigmoid_derivative(x):
     return sig * (1 - sig)
 
 net = [
-    [0, 0, 0], # input layer placeholder 
+    [input_neuron(), input_neuron(), input_neuron()],
     [neuron(list(np.random.uniform(-0.5, 0.5, 3)), float(np.random.uniform(-0.5, 0.5))),
      neuron(list(np.random.uniform(-0.5, 0.5, 3)), float(np.random.uniform(-0.5, 0.5))),
      neuron(list(np.random.uniform(-0.5, 0.5, 3)), float(np.random.uniform(-0.5, 0.5))),
@@ -91,9 +98,9 @@ def main():
     for i in range(1000000):
         target = binary_results[i % len(binary_results)]
         # use normalized raw inputs (don't apply sigmoid to inputs)
-        net[0] = [study_hours[i % len(study_hours)] / max_study,
-              absences[i % len(absences)] / max_absence,
-              previous_grade[i % len(previous_grade)]/max_prev]
+        net[0][0].set_input(study_hours[i % len(study_hours)] / max_study)
+        net[0][1].set_input(absences[i % len(absences)] / max_absence)
+        net[0][2].set_input(previous_grade[i % len(previous_grade)] / max_prev)
         # feedforward
         '''
         net[1][0].feedforward(net[0])
@@ -106,7 +113,7 @@ def main():
         '''
         ## this is at the same time as the above three lines, but more general for any number of layers and neurons
         for k in range(len(net[1])):
-            net[1][k].feedforward(net[0])
+            net[1][k].feedforward([current_neuron.output for current_neuron in net[0]])
 
         for k in range(2, len(net)):
             for j in range(len(net[k])):
@@ -215,11 +222,14 @@ def main():
                     inp = [test_study_hours[vi] / max_study,
                         test_absences[vi] / max_absence,
                         test_previous_grade[vi] / max_prev]
+                    for input_index, value in enumerate(inp):
+                        net[0][input_index].set_input(value)
                     # feedforward
-                    net[1][0].feedforward(inp)
-                    net[1][1].feedforward(inp)
-                    net[1][2].feedforward(inp)
-                    net[1][3].feedforward(inp)
+                    input_outputs = [current_neuron.output for current_neuron in net[0]]
+                    net[1][0].feedforward(input_outputs)
+                    net[1][1].feedforward(input_outputs)
+                    net[1][2].feedforward(input_outputs)
+                    net[1][3].feedforward(input_outputs)
                     net[2][0].feedforward([net[1][0].output, net[1][1].output, net[1][2].output, net[1][3].output])
                     net[2][1].feedforward([net[1][0].output, net[1][1].output, net[1][2].output, net[1][3].output])
                     out = net[3][0].feedforward([net[2][0].output, net[2][1].output])
@@ -239,16 +249,17 @@ def main():
     print(f"Max validation accuracy achieved: {max_accuracy:.4f}")
     print("Predictions:")
     for i in range(len(binary_results)):     
-        net[0] = [study_hours[i % len(study_hours)] ,
-              absences[i % len(absences)],
-              previous_grade[i % len(previous_grade)]]
+            net[0][0].set_input(study_hours[i % len(study_hours)] / max_study)
+            net[0][1].set_input(absences[i % len(absences)] / max_absence)
+            net[0][2].set_input(previous_grade[i % len(previous_grade)] / max_prev)
         # feedforward
-        net[1][0].feedforward(net[0])
-        net[1][1].feedforward(net[0])
-        net[1][2].feedforward(net[0])
-        net[1][3].feedforward(net[0])
-        net[2][0].feedforward([net[1][0].output, net[1][1].output, net[1][2].output, net[1][3].output])
-        net[2][1].feedforward([net[1][0].output, net[1][1].output, net[1][2].output, net[1][3].output])
-        output = net[3][0].feedforward([net[2][0].output, net[2][1].output])
-        print(f"Test case {i}: Predicted={output:.4f}, Actual={binary_results[i]}")
+            input_outputs = [current_neuron.output for current_neuron in net[0]]
+            net[1][0].feedforward(input_outputs)
+            net[1][1].feedforward(input_outputs)
+            net[1][2].feedforward(input_outputs)
+            net[1][3].feedforward(input_outputs)
+            net[2][0].feedforward([net[1][0].output, net[1][1].output, net[1][2].output, net[1][3].output])
+            net[2][1].feedforward([net[1][0].output, net[1][1].output, net[1][2].output, net[1][3].output])
+            output = net[3][0].feedforward([net[2][0].output, net[2][1].output])
+            print(f"Test case {i}: Predicted={output:.4f}, Actual={binary_results[i]}")
 main()

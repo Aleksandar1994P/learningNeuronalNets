@@ -93,10 +93,16 @@ def run_forward_only_session(sample_index=0, seed=42):
                 conv_output[i, j, k] = np.sum(conv_weights[i] * input_patch)
 
     pool_output = np.zeros((16, 13, 13), dtype=np.float32)
+    pool_indices = np.full((16, 13, 13, 2), -1, dtype=np.int64)
     for i in range(16):
         for j in range(13):
             for k in range(13):
-                pool_output[i, j, k] = np.max(conv_output[i, j * 2:j * 2 + 2, k * 2:k * 2 + 2])
+                pool_window = conv_output[i, j * 2:j * 2 + 2, k * 2:k * 2 + 2]
+                winning_index = np.unravel_index(np.argmax(pool_window), pool_window.shape)
+                winning_value = pool_window[winning_index]
+                if winning_value > 0:
+                    pool_output[i, j, k] = winning_value
+                    pool_indices[i, j, k] = (j * 2 + winning_index[0], k * 2 + winning_index[1])
 
     flattened_output = pool_output.flatten()
 
