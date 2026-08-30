@@ -48,6 +48,14 @@ class weight:
     def set_new_weight(self):
         self.weight = self.updated_weight
 
+
+def apply_weight_updates(conv_neurons, dense_neurons, output_neurons):
+    for neurons in (conv_neurons, dense_neurons, output_neurons):
+        for neuron in neurons:
+            for connection in neuron.weights:
+                connection.set_new_weight()
+
+
 class neuron:
     def __init__(self, weights, bias, activation="sigmoid"):
         self.weights = [weight(value) for value in weights]
@@ -115,16 +123,7 @@ def load_mnist_dataset():
 
 
 
-def run_forward_only_session(sample_index=0, seed=42):
-    (_, _), (x_test, y_test) = load_mnist_dataset()
-    input_image = x_test[sample_index].astype(np.float32) / 255.0
-
-    np.random.seed(seed)
-    true_digit = int(y_test[sample_index])
-    print("Forward-only session (no backprop)")
-    print("Using MNIST sample index", sample_index)
-    print("Actual digit in the image:", true_digit)
-
+def initialize_network():
     conv_neurons = [
         neuron(np.random.randn(9) * 0.1, 0, activation="linear")
         for _ in range(16)
@@ -140,6 +139,70 @@ def run_forward_only_session(sample_index=0, seed=42):
         for _ in range(10)
     ]
 
+    return conv_neurons, dense_neurons, output_neurons
+
+
+def save_weights(file_path, conv_neurons, dense_neurons, output_neurons):
+    os.makedirs(os.path.dirname(file_path) or ".", exist_ok=True)
+
+    conv_weights = np.array([
+        [connection.weight for connection in neuron.weights]
+        for neuron in conv_neurons
+    ], dtype=np.float32)
+    conv_biases = np.array([neuron.bias for neuron in conv_neurons], dtype=np.float32)
+
+    dense_weights = np.array([
+        [connection.weight for connection in neuron.weights]
+        for neuron in dense_neurons
+    ], dtype=np.float32)
+    dense_biases = np.array([neuron.bias for neuron in dense_neurons], dtype=np.float32)
+
+    output_weights = np.array([
+        [connection.weight for connection in neuron.weights]
+        for neuron in output_neurons
+    ], dtype=np.float32)
+    output_biases = np.array([neuron.bias for neuron in output_neurons], dtype=np.float32)
+
+    np.savez(
+        file_path,
+        conv_weights=conv_weights,
+        conv_biases=conv_biases,
+        dense_weights=dense_weights,
+        dense_biases=dense_biases,
+        output_weights=output_weights,
+        output_biases=output_biases,
+    )
+    return file_path
+
+
+def load_weights(file_path, conv_neurons, dense_neurons, output_neurons):
+    data = np.load(file_path)
+
+    for idx, neuron in enumerate(conv_neurons):
+        for j, connection in enumerate(neuron.weights):
+            value = float(data["conv_weights"][idx, j])
+            connection.weight = value
+            connection.updated_weight = value
+        neuron.bias = float(data["conv_biases"][idx])
+
+    for idx, neuron in enumerate(dense_neurons):
+        for j, connection in enumerate(neuron.weights):
+            value = float(data["dense_weights"][idx, j])
+            connection.weight = value
+            connection.updated_weight = value
+        neuron.bias = float(data["dense_biases"][idx])
+
+    for idx, neuron in enumerate(output_neurons):
+        for j, connection in enumerate(neuron.weights):
+            value = float(data["output_weights"][idx, j])
+            connection.weight = value
+            connection.updated_weight = value
+        neuron.bias = float(data["output_biases"][idx])
+
+    return conv_neurons, dense_neurons, output_neurons
+
+
+def forward_and_backprop(input_image, true_digit, conv_neurons, dense_neurons, output_neurons):
     conv_output = np.zeros((16, 26, 26), dtype=np.float32)
     for i in range(16):
         for j in range(26):
@@ -161,7 +224,6 @@ def run_forward_only_session(sample_index=0, seed=42):
 
     flattened_output = pool_output.flatten()
 
-
     dense_output = np.array([
         current_neuron.feedforward(flattened_output)
         for current_neuron in dense_neurons
@@ -181,10 +243,6 @@ def run_forward_only_session(sample_index=0, seed=42):
     brier_score = np.mean((softmax_output - true_label) ** 2)
     brier_grad = 2.0 * (softmax_output - true_label) / len(true_label)
     output_delta = brier_grad * softmax_output * (1.0 - softmax_output)
-    print("Predicted digit:", predicted_digit)
-    print("Softmax Output:", softmax_output)
-    print("True Label (One-hot):", true_label)
-    print("Brier Score:", brier_score)
 
     for j, neuron in enumerate(output_neurons):
         neuron.error = output_delta[j]
@@ -205,24 +263,84 @@ def run_forward_only_session(sample_index=0, seed=42):
             connection.update(hidden_delta, flattened_output[m])
         neuron.bias -= lr * hidden_delta
 
-    # Backpropagation start
-    for k in range(len(net) - 2, 0, -1):
-        for j in range(len(net[k])):
-            downstream_error = sum(
-                net[k + 1][n].weights[j].weight *
-                net[k + 1][n].weights[j].error
-                for n in range(len(net[k + 1]))
-            )
+    dense_grad = np.zeros_like(flattened_output, dtype=np.float32)
+    for j, neuron in enumerate(dense_neurons):
+        for m, connection in enumerate(neuron.weights):
+            dense_grad[m] += neuron.error * connection.weight
 
-            delta = downstream_error * sigmoid_derivative(net[k][j].input_sum)
+    pool_grad = dense_grad.reshape((16, 13, 13))
+    conv_grad = np.zeros_like(conv_output, dtype=np.float32)
+    for i in range(16):
+        for j in range(13):
+            for k in range(13):
+                r, c = pool_indices[i, j, k]
+                if r != -1 and c != -1:
+                    conv_grad[i, r, c] += pool_grad[i, j, k]
 
-            for m in range(len(net[k][j].weights)):
-                net[k][j].weights[m].update(delta, net[k - 1][m].output)
+    for filter_idx in range(16):
+        kernel_grad = np.zeros(9, dtype=np.float32)
+        for y in range(26):
+            for x in range(26):
+                patch = input_image[y:y + 3, x:x + 3].flatten()
+                kernel_grad += patch * conv_grad[filter_idx, y, x]
 
-            net[k][j].bias -= lr * delta
+        for w_idx, connection in enumerate(conv_neurons[filter_idx].weights):
+            connection.update(kernel_grad[w_idx], 1.0)
+        conv_neurons[filter_idx].bias -= lr * np.sum(conv_grad[filter_idx])
+
+    apply_weight_updates(conv_neurons, dense_neurons, output_neurons)
+
+    return {
+        "predicted_digit": predicted_digit,
+        "true_digit": true_digit,
+        "brier_score": float(brier_score),
+        "softmax_output": softmax_output,
+        "true_label": true_label,
+    }
+
+
+def train_on_samples(sample_indices=None, seed=42, save_path="mnist_output/cnn_weights.npz", brier_window=50):
+    np.random.seed(seed)
+    conv_neurons, dense_neurons, output_neurons = initialize_network()
+    (_, _), (x_test, y_test) = load_mnist_dataset()
+    recent_brier_scores = []
+    recent_correct_flags = []
+
+    if sample_indices is None:
+        sample_indices = list(range(len(x_test)))
+
+    for sample_index in sample_indices:
+        input_image = x_test[sample_index].astype(np.float32) / 255.0
+        true_digit = int(y_test[sample_index])
+        metrics = forward_and_backprop(input_image, true_digit, conv_neurons, dense_neurons, output_neurons)
+
+        correct = metrics["predicted_digit"] == metrics["true_digit"]
+        recent_brier_scores.append(metrics["brier_score"])
+        recent_correct_flags.append(correct)
+        if len(recent_brier_scores) > brier_window:
+            recent_brier_scores.pop(0)
+            recent_correct_flags.pop(0)
+        avg_recent_brier = sum(recent_brier_scores) / len(recent_brier_scores)
+        correct_count_last_window = sum(recent_correct_flags)
+        recent_accuracy = correct_count_last_window / len(recent_correct_flags)
+
+        print(
+            f"sample={sample_index:>4} "
+            f"pred={metrics['predicted_digit']} "
+            f"target={metrics['true_digit']} "
+            f"correct={str(correct).lower()} "
+            f"brier={metrics['brier_score']:.6f} "
+            f"avg_last_{len(recent_brier_scores)}={avg_recent_brier:.6f} "
+            f"acc_last_{len(recent_correct_flags)}={recent_accuracy:.3f} "
+            f"hits_last_{len(recent_correct_flags)}={correct_count_last_window}"
+        )
+
+    save_path = save_weights(save_path, conv_neurons, dense_neurons, output_neurons)
+    print(f"Saved weights to: {save_path}")
+    return conv_neurons, dense_neurons, output_neurons
 
 
 if __name__ == "__main__":
-    run_forward_only_session()
+    train_on_samples(sample_indices=list(range(100000)))
 
 
