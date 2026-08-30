@@ -24,6 +24,48 @@ import numpy as np
 from PIL import Image
 
 
+def sigmoid(x):
+    return 1 / (1 + np.exp(-x))
+
+
+def relu(x):
+    return max(0, x)
+
+
+lr = 0.001
+
+
+class weight:
+    def __init__(self, value):
+        self.weight = value
+        self.updated_weight = value
+        self.error = 0
+
+    def update(self, error, input_value):
+        self.error = error
+        self.updated_weight = self.weight - lr * error * input_value
+
+    def set_new_weight(self):
+        self.weight = self.updated_weight
+
+class neuron:
+    def __init__(self, weights, bias, activation="sigmoid"):
+        self.weights = [weight(value) for value in weights]
+        self.bias = bias
+        self.activation = activation
+        self.output = 0
+
+    def feedforward(self, inputs):
+        total = np.dot([connection.weight for connection in self.weights], inputs) + self.bias
+        self.input_sum = total
+        if self.activation == "relu":
+            self.output = relu(total)
+        elif self.activation == "linear":
+            self.output = total
+        else:
+            self.output = sigmoid(total)
+        return self.output
+    
 input_shape = (28, 28)  # Grayscale images
 
 
@@ -83,14 +125,27 @@ def run_forward_only_session(sample_index=0, seed=42):
     print("Using MNIST sample index", sample_index)
     print("Actual digit in the image:", true_digit)
 
-    conv_weights = np.random.randn(16, 3, 3) * 0.1
+    conv_neurons = [
+        neuron(np.random.randn(9) * 0.1, 0, activation="linear")
+        for _ in range(16)
+    ]
+
+    dense_neurons = [
+        neuron(np.random.randn(16 * 13 * 13) * 0.1, 0, activation="relu")
+        for _ in range(32)
+    ]
+
+    output_neurons = [
+        neuron(np.random.randn(32) * 0.1, 0, activation="linear")
+        for _ in range(10)
+    ]
 
     conv_output = np.zeros((16, 26, 26), dtype=np.float32)
     for i in range(16):
         for j in range(26):
             for k in range(26):
                 input_patch = input_image[j:j + 3, k:k + 3]
-                conv_output[i, j, k] = np.sum(conv_weights[i] * input_patch)
+                conv_output[i, j, k] = conv_neurons[i].feedforward(input_patch.flatten())
 
     pool_output = np.zeros((16, 13, 13), dtype=np.float32)
     pool_indices = np.full((16, 13, 13, 2), -1, dtype=np.int64)
@@ -106,12 +161,16 @@ def run_forward_only_session(sample_index=0, seed=42):
 
     flattened_output = pool_output.flatten()
 
-    dense_weights = np.random.randn(32, flattened_output.size) * 0.1
-    dense_output = np.dot(dense_weights, flattened_output)
-    dense_output = np.maximum(0, dense_output)
 
-    output_weights = np.random.randn(10, dense_output.size) * 0.1
-    output = np.dot(output_weights, dense_output)
+    dense_output = np.array([
+        current_neuron.feedforward(flattened_output)
+        for current_neuron in dense_neurons
+    ])
+
+    output = np.array([
+        current_neuron.feedforward(dense_output)
+        for current_neuron in output_neurons
+    ])
     exp_output = np.exp(output - np.max(output))
     softmax_output = exp_output / np.sum(exp_output)
     predicted_digit = int(np.argmax(softmax_output))
@@ -120,10 +179,47 @@ def run_forward_only_session(sample_index=0, seed=42):
     true_label[true_digit] = 1.0
 
     brier_score = np.mean((softmax_output - true_label) ** 2)
+    brier_grad = 2.0 * (softmax_output - true_label) / len(true_label)
+    output_delta = brier_grad * softmax_output * (1.0 - softmax_output)
     print("Predicted digit:", predicted_digit)
     print("Softmax Output:", softmax_output)
     print("True Label (One-hot):", true_label)
     print("Brier Score:", brier_score)
+
+    for j, neuron in enumerate(output_neurons):
+        neuron.error = output_delta[j]
+        for m, connection in enumerate(neuron.weights):
+            connection.update(neuron.error, dense_output[m])
+        neuron.bias -= lr * neuron.error
+
+    for j, neuron in enumerate(dense_neurons):
+        downstream_error = sum(
+            output_neurons[n].weights[j].weight * output_neurons[n].error
+            for n in range(len(output_neurons))
+        )
+
+        hidden_delta = downstream_error * (1.0 if neuron.output > 0 else 0.0)
+
+        neuron.error = hidden_delta
+        for m, connection in enumerate(neuron.weights):
+            connection.update(hidden_delta, flattened_output[m])
+        neuron.bias -= lr * hidden_delta
+
+    # Backpropagation start
+    for k in range(len(net) - 2, 0, -1):
+        for j in range(len(net[k])):
+            downstream_error = sum(
+                net[k + 1][n].weights[j].weight *
+                net[k + 1][n].weights[j].error
+                for n in range(len(net[k + 1]))
+            )
+
+            delta = downstream_error * sigmoid_derivative(net[k][j].input_sum)
+
+            for m in range(len(net[k][j].weights)):
+                net[k][j].weights[m].update(delta, net[k - 1][m].output)
+
+            net[k][j].bias -= lr * delta
 
 
 if __name__ == "__main__":

@@ -47,7 +47,6 @@ class neuron:
         self.weights = [weight(value) for value in weights]
         self.bias = bias
         self.output = 0
-        self.error = 0
 
     def feedforward(self, inputs):
         total = np.dot([connection.weight for connection in self.weights], inputs) + self.bias
@@ -148,7 +147,6 @@ def main():
                 )
 
                 delta = downstream_error * sigmoid_derivative(net[k][j].input_sum)
-                net[k][j].error = delta
 
                 for m in range(len(net[k][j].weights)):
                     net[k][j].weights[m].update(delta, net[k - 1][m].output)
