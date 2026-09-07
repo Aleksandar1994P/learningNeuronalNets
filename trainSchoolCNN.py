@@ -32,7 +32,7 @@ def relu(x):
     return max(0, x)
 
 
-lr = 0.001
+lr = 0.1
 
 
 class weight:
@@ -299,19 +299,18 @@ def forward_and_backprop(input_image, true_digit, conv_neurons, dense_neurons, o
     }
 
 
-def train_on_samples(sample_indices=None, seed=42, save_path="mnist_output/cnn_weights.npz", brier_window=50):
+def train_on_samples(seed=42, save_path="mnist_output/cnn_weights.npz", brier_window=50):
     np.random.seed(seed)
     conv_neurons, dense_neurons, output_neurons = initialize_network()
-    (_, _), (x_test, y_test) = load_mnist_dataset()
+    (x_train, y_train), (_, _) = load_mnist_dataset()
     recent_brier_scores = []
     recent_correct_flags = []
 
-    if sample_indices is None:
-        sample_indices = list(range(len(x_test)))
+    sample_indices = list(range(len(x_train)))
 
     for sample_index in sample_indices:
-        input_image = x_test[sample_index].astype(np.float32) / 255.0
-        true_digit = int(y_test[sample_index])
+        input_image = x_train[sample_index].astype(np.float32) / 255.0
+        true_digit = int(y_train[sample_index])
         metrics = forward_and_backprop(input_image, true_digit, conv_neurons, dense_neurons, output_neurons)
 
         correct = metrics["predicted_digit"] == metrics["true_digit"]
@@ -341,6 +340,6 @@ def train_on_samples(sample_indices=None, seed=42, save_path="mnist_output/cnn_w
 
 
 if __name__ == "__main__":
-    train_on_samples(sample_indices=list(range(100000)))
+    train_on_samples()
 
 
