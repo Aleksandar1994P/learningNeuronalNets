@@ -1,7 +1,9 @@
+from email.mime import text
 from pathlib import Path
 from collections import Counter
 import heapq
 import json
+import re
 
 from numpy import inf
 
@@ -47,13 +49,14 @@ def download_wikipedia(
 	return limited
 
 
-def merge_adjacent_if_substring(lst, source):
+def merge_pair_tokens(lst, pair):
+    left, right = pair
     result = []
     i = 0
     while i < len(lst):
-        if i + 1 < len(lst) and (lst[i] + lst[i+1]) in source:
-            result.append(lst[i] + lst[i+1])
-            i += 2  # skip both merged elements
+        if i + 1 < len(lst) and lst[i] == left and lst[i + 1] == right:
+            result.append(left + right)
+            i += 2
         else:
             result.append(lst[i])
             i += 1
@@ -74,81 +77,63 @@ def build_bpe_vocabulary(
 			continue
 
 		article_count += 1
-		word_counts.update(text.lower().split())
+		tokens = re.findall(r"[a-zA-Z]+", text.lower())
+		word_counts.update(tokens)
 
 	if not word_counts:
 		raise ValueError("No text found in the limited Wikipedia sample.")
 
 	vocabulary = {word: list(word) + ["</w>"] for word in word_counts}
-	vocabulary_dict = {symbol: i for i, symbol in enumerate(sorted({symbol for word in vocabulary.values() for symbol in word}))}
 	pair_counts = Counter()
-	inserted = 0
+	pair_locations = {}
 	merged_symbol = ""
-	while len(vocabulary_dict) < vocab_size:
-		for word in vocabulary.keys():
-			vocabulary[word] = merge_adjacent_if_substring(vocabulary[word], vocabulary_dict)
-			for left, right in zip(vocabulary[word], vocabulary[word][1:]):
+	merged_list = []
+	vocabulary_dict = {symbol: i for i, symbol in enumerate(sorted({symbol for word in vocabulary.values() for symbol in word}))}
+
+	for word in vocabulary.keys():
+		for left, right in zip(vocabulary[word], vocabulary[word][1:]):
 				pair_counts[(left, right)] += word_counts[word]
-		aux = pair_counts.most_common() 
-		merged_symbol = "".join(aux[inserted][0])
+				pair_locations.setdefault((left, right), set()).add(word)
+	best_pair = pair_counts.most_common(1)[0][0]
+	merged_list.append(best_pair)
+	merged_symbol = "".join(best_pair)
+	pair_counts.pop(best_pair, None)
+	vocabulary_dict[merged_symbol] = len(vocabulary_dict)
+
+	while len(vocabulary_dict) < vocab_size:
+		for word in list(pair_locations[best_pair]):        # snapshot: safe to mutate original
+			before = vocabulary[word]
+			for pair in zip(before, before[1:]):
+				pair_counts[pair] -= word_counts[word]
+				pair_locations[pair].discard(word)           # set, not list
+
+			merged = merge_pair_tokens(before, best_pair)
+			vocabulary[word] = merged
+
+			for pair in zip(merged, merged[1:]):
+				pair_counts[pair] += word_counts[word]
+				pair_locations.setdefault(pair, set()).add(word)
+
+		pair_counts.pop(best_pair, None)
+		best_pair = pair_counts.most_common(1)[0][0]
+		merged_symbol = "".join(best_pair)
+		merged_list.append(best_pair)
 		if merged_symbol not in vocabulary_dict:
 			vocabulary_dict[merged_symbol] = len(vocabulary_dict)
-		inserted += 1
 
-	merge_heap = [(-count, pair) for pair, count in pair_counts.items()]
-	heapq.heapify(merge_heap)
-	merges = []
 
-	while merge_heap and len(merges) + 256 < vocab_size:
-		neg_count, best_pair = heapq.heappop(merge_heap)
-		count = -neg_count
-		if pair_counts.get(best_pair, 0) != count:
-			continue
-
-		merged_symbol = "".join(best_pair)
-		merges.append([best_pair[0], best_pair[1]])
-
-		for word in list(vocabulary):
-			symbols = vocabulary[word]
-			merged_symbols = []
-			symbol_index = 0
-			while symbol_index < len(symbols):
-				if (
-					symbol_index + 1 < len(symbols)
-					and (symbols[symbol_index], symbols[symbol_index + 1]) == best_pair
-				):
-					merged_symbols.append(merged_symbol)
-					symbol_index += 2
-				else:
-					merged_symbols.append(symbols[symbol_index])
-					symbol_index += 1
-			vocabulary[word] = merged_symbols
-
-		new_pair_counts = Counter()
-		for word, symbols in vocabulary.items():
-			for left, right in zip(symbols, symbols[1:]):
-				new_pair_counts[(left, right)] += word_counts[word]
-
-		for pair in list(pair_counts):
-			if pair not in new_pair_counts:
-				del pair_counts[pair]
-		for pair, pair_count in new_pair_counts.items():
-			pair_counts[pair] = pair_count
-
-		merge_heap = [(-count, pair) for pair, count in pair_counts.items()]
-		heapq.heapify(merge_heap)
-
-	symbols = sorted({symbol for word in vocabulary.values() for symbol in word})
 	result = {
 		"algorithm": "byte-pair encoding",
 		"articles_used": article_count,
-		"vocab_size": len(symbols),
-		"tokens": symbols,
-		"merges": merges,
+		"vocab_size": len(vocabulary_dict),
+		"tokens": {token: idx for token, idx in vocabulary_dict.items()},
+		"merges": merged_list,
 	}
 
 	output_path = Path(output_file)
 	output_path.parent.mkdir(parents=True, exist_ok=True)
+
+
 	output_path.write_text(json.dumps(result), encoding="utf-8")
 	return result
 
