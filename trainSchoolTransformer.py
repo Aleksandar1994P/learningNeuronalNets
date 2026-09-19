@@ -5,8 +5,69 @@ import heapq
 import json
 import re
 
+import numpy as np
 from numpy import inf
 
+'''
+                         DECODER-ONLY TRANSFORMER
+                      (what you need for next-char prediction)
+
+Input: character ids, e.g. [ 'h','e','l','l' ]  (seq_len = 4)
+     │
+     ▼
+┌───────────────────────────────────┐
+│  Token Embedding                  │   lookup table
+│  shape: (vocab_size, d_model)     │   id -> vector of length d_model
+└───────────────┬────────────────────┘
+                ▼
+        (seq_len × d_model) matrix
+                │
+                ▼
+        +  Positional Encoding        (same shape, added elementwise)
+                │
+                ▼
+┌────────────────────────────────────────────┐
+│           Decoder Block   (×N)              │
+│                                              │
+│   ┌──────────────────────────────────┐      │
+│   │  Masked Multi-Head                │      │
+│   │  Self-Attention                   │      │
+│   │  (each position sees only         │      │
+│   │   itself + earlier positions)     │      │
+│   └────────────┬───────────────────────┘     │
+│                ▼                              │
+│         Add (residual) & LayerNorm            │
+│                │                              │
+│                ▼                              │
+│   ┌──────────────────────────────────┐       │
+│   │  Feed-Forward                     │       │
+│   │  Linear -> ReLU -> Linear         │       │
+│   └────────────┬───────────────────────┘      │
+│                ▼                              │
+│         Add (residual) & LayerNorm            │
+└────────────────┬─────────────────────────────┘
+                  │  (stack N of these blocks)
+                  ▼
+        (seq_len × d_model) matrix
+                  │
+                  ▼
+        Linear projection  → (seq_len × vocab_size)
+                  │
+                  ▼
+               Softmax
+                  │
+                  ▼
+     Probability distribution over next character,
+        taken from the LAST position's output
+'''
+def relu(x):
+	return np.maximum(0, x)
+
+def softmax(x, axis=-1):
+	"""Compute the softmax of each element along an axis of X."""
+	x_max = np.max(x, axis=axis, keepdims=True)
+	e_x = np.exp(x - x_max)
+	return e_x / np.sum(e_x, axis=axis, keepdims=True)
 
 def _ascii_only(text):
 	"""Keep only extended ASCII characters (0-255) and remove everything else."""
@@ -67,7 +128,7 @@ def build_bpe_vocabulary(
 	output_file=r"E:\huggingface\wikipedia\vocabulary.json",
 	vocab_size=8192,
 ):
-	"""Build a byte-pair-encoding vocabulary from Wikipedia text."""
+	"""Build a char-pair-encoding vocabulary from Wikipedia text."""
 	word_counts = Counter()
 	article_count = 0
 
@@ -138,6 +199,156 @@ def build_bpe_vocabulary(
 	return result
 
 
+def load_vocabulary(vocabulary_file=r"E:\huggingface\wikipedia\vocabulary.json", return_payload=False):
+	"""Load a serialized BPE vocabulary JSON file and optionally return the full payload."""
+	path = Path(vocabulary_file)
+	if not path.exists():
+		raise FileNotFoundError(f"Vocabulary file not found: {path}")
+
+	with path.open("r", encoding="utf-8") as f:
+		payload = json.load(f)
+
+	if not isinstance(payload, dict):
+		raise ValueError(f"Unsupported vocabulary format in {path}")
+
+	if return_payload:
+		return payload
+	if "tokens" in payload:
+		return payload["tokens"]
+	return payload
+
+
+def text_to_token_sequence(text, vocabulary=None, vocabulary_file=r"E:\huggingface\wikipedia\vocabulary.json"):
+	"""Convert input text into a token-id sequence using the learned BPE merge rules."""
+	if vocabulary is None:
+		payload = load_vocabulary(vocabulary_file, return_payload=True)
+		vocabulary_tokens = payload.get("tokens", {})
+		merges = payload.get("merges", [])
+	elif isinstance(vocabulary, dict) and "tokens" in vocabulary:
+		vocabulary_tokens = vocabulary["tokens"]
+		merges = vocabulary.get("merges", [])
+	else:
+		vocabulary_tokens = vocabulary
+		merges = []
+		if Path(vocabulary_file).exists():
+			payload = load_vocabulary(vocabulary_file, return_payload=True)
+			merges = payload.get("merges", [])
+
+	if not isinstance(vocabulary_tokens, dict):
+		raise TypeError("Vocabulary must be a dictionary mapping token -> token_id.")
+
+	if text is None:
+		return []
+	text = str(text).lower()
+	if not text:
+		return []
+
+	words = re.findall(r"[a-zA-Z]+", text)
+	if not words:
+		return []
+
+	sequence = []
+	for word in words:
+		symbols = list(word) + ["</w>"]
+		for pair in merges:
+			symbols = merge_pair_tokens(symbols, pair)
+
+		for symbol in symbols:
+			if symbol not in vocabulary_tokens:
+				raise KeyError(f"Token {symbol!r} is not present in the vocabulary.")
+			sequence.append(vocabulary_tokens[symbol])
+
+	return sequence
+
+
+def build_sinusoidal_table(max_seq_len, d_model):
+    """Pure formula — no randomness, no training, computed once."""
+    pos_embedding_table = np.zeros((max_seq_len, d_model))
+
+    for pos in range(max_seq_len):
+        for i in range(0, d_model, 2):
+            angle = pos / (10000 ** (i / d_model))
+            pos_embedding_table[pos, i]     = np.sin(angle)
+            if i + 1 < d_model:
+                pos_embedding_table[pos, i + 1] = np.cos(angle)
+
+    return pos_embedding_table
+
+d_model = 16
+pos_embedding_table = build_sinusoidal_table(32, d_model)   # fixed, never updated
+
+embedding_vector = np.random.randn(len(load_vocabulary()), d_model).astype(np.float32)
+wQ = np.random.randn(d_model, d_model).astype(np.float32)
+wK = np.random.randn(d_model, d_model).astype(np.float32)
+wV = np.random.randn(d_model, d_model).astype(np.float32)
+
+# Transformer feed-forward and output parameters.
+ffn_dim = 4 * d_model
+w1 = np.random.randn(d_model, ffn_dim).astype(np.float32)
+b1 = np.zeros(ffn_dim, dtype=np.float32)
+w2 = np.random.randn(ffn_dim, d_model).astype(np.float32)
+b2 = np.zeros(d_model, dtype=np.float32)
+w_out = np.random.randn(d_model, len(load_vocabulary())).astype(np.float32)
+
+# LayerNorm starts as an identity transform and is learned during training.
+gamma1 = np.ones(d_model, dtype=np.float32)
+beta1 = np.zeros(d_model, dtype=np.float32)
+gamma2 = np.ones(d_model, dtype=np.float32)
+beta2 = np.zeros(d_model, dtype=np.float32)
+
+def layer_norm(x, gamma, beta, eps=1e-5):
+    mu = x.mean(axis=-1, keepdims=True)
+    var = x.var(axis=-1, keepdims=True)
+    x_norm = (x - mu) / np.sqrt(var + eps)
+    return gamma * x_norm + beta
+
+def feed_forward(x):
+	hidden = relu(x @ w1 + b1)
+	return hidden @ w2 + b2
+
 if __name__ == "__main__":
-	build_bpe_vocabulary(
-		dataset=download_wikipedia(max_articles=100))
+    vocab = load_vocabulary()
+    token_ids = text_to_token_sequence("hello world", vocab)
+    print(token_ids)
+
+    id_to_token = {v: k for k, v in vocab.items()}
+
+    embedded_inputs = []
+    for token_id in token_ids:
+        print(f"Token ID: {token_id}, Token: {id_to_token[token_id]}")
+        print(f"Embedding Vector: {embedding_vector[token_id]}")
+        embedded_inputs.append(embedding_vector[token_id])
+
+    embedded_inputs = np.array(embedded_inputs)                         # (seq_len, d_model)
+    embedded_inputs = embedded_inputs + pos_embedding_table[:len(embedded_inputs)]
+
+    # --- Self-attention block ---
+    Q = embedded_inputs @ wQ
+    K = embedded_inputs @ wK
+    V = embedded_inputs @ wV
+    scores = Q @ K.T / np.sqrt(d_model)
+    scores = np.tril(scores)          # mask future positions (causal)
+    scores = np.where(scores == 0, -np.inf, scores)  # don't forget to mask BEFORE softmax
+    weights = softmax(scores, axis=-1)
+    attn_out = weights @ V
+
+    # Residual + LayerNorm #1
+    x = layer_norm(embedded_inputs + attn_out, gamma1, beta1)
+
+	# --- Feed-forward block ---
+    ffn_out = feed_forward(x)
+
+    # Residual + LayerNorm #2
+    x = layer_norm(x + ffn_out, gamma2, beta2)
+
+    # --- Output prediction ---
+    logits = x @ w_out                 # (seq_len, vocab_size)
+    probs = softmax(logits, axis=-1)
+    predicted_ids = np.argmax(probs, axis=-1)
+    predicted_tokens = [id_to_token[token_id] for token_id in predicted_ids]
+
+    print(embedded_inputs.shape)   # (seq_len, d_model) — this is your model input
+    print("Predicted IDs:", predicted_ids)
+    print("Predicted tokens:", predicted_tokens)
+    print("Next token:", predicted_tokens[-1])
+	

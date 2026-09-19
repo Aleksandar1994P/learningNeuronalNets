@@ -1,6 +1,6 @@
 import unittest
 
-from trainSchoolTransformer import merge_pair_tokens, pair_delta_after_merge
+from trainSchoolTransformer import merge_pair_tokens, text_to_token_sequence
 
 
 class TestBPEHelpers(unittest.TestCase):
@@ -14,41 +14,54 @@ class TestBPEHelpers(unittest.TestCase):
         result = merge_pair_tokens(tokens, ("a", "b"))
         self.assertEqual(result, ["x", "y", "z"])
 
-    def test_pair_delta_after_merge_reports_removed_and_new_pairs(self):
-        before = ["a", "b", "c", "b"]
-        after = ["ab", "c", "b"]
-
-        decrements, increments = pair_delta_after_merge(before, after)
-
-        self.assertIn(("a", "b"), decrements)
-        self.assertIn(("b", "c"), decrements)
-        self.assertIn(("c", "b"), decrements)
-
-        self.assertIn(("ab", "c"), increments)
-        self.assertIn(("c", "b"), increments)
-
-    def test_pair_delta_after_merge_no_change(self):
-        before = ["a", "b", "c"]
-        after = ["a", "b", "c"]
-
-        decrements, increments = pair_delta_after_merge(before, after)
-
-        self.assertEqual(decrements, [])
-        self.assertEqual(increments, [])
-
     def test_merge_pair_tokens_handles_multiple_matches(self):
         tokens = ["a", "b", "a", "b"]
         result = merge_pair_tokens(tokens, ("a", "b"))
         self.assertEqual(result, ["ab", "ab"])
 
-    def test_pair_delta_after_merge_detects_new_pair_creation(self):
-        before = ["a", "b", "x"]
-        after = ["ab", "x"]
+    def test_text_to_token_sequence_uses_merge_rules(self):
+        vocab = {
+            "h": 0,
+            "e": 1,
+            "l": 2,
+            "o": 3,
+            "w": 4,
+            "r": 5,
+            "d": 6,
+            "</w>": 7,
+            "he": 8,
+            "hel": 9,
+            "hell": 10,
+            "hello": 11,
+            "hello</w>": 12,
+            "wo": 13,
+            "wor": 14,
+            "worl": 15,
+            "world": 16,
+            "world</w>": 17,
+        }
+        merges = [
+            ("h", "e"),
+            ("he", "l"),
+            ("hel", "l"),
+            ("hell", "o"),
+            ("hello", "</w>"),
+            ("w", "o"),
+            ("wo", "r"),
+            ("wor", "l"),
+            ("worl", "d"),
+            ("world", "</w>"),
+        ]
 
-        decrements, increments = pair_delta_after_merge(before, after)
+        payload = {"tokens": vocab, "merges": merges}
+        self.assertEqual(text_to_token_sequence("hello world", payload), [12, 17])
 
-        self.assertEqual(decrements, [("a", "b")])
-        self.assertEqual(increments, [("ab", "x")])
+    def test_text_to_token_sequence_raises_when_symbols_are_missing(self):
+        vocab = {"h": 0, "e": 1, "l": 2, "o": 3, "</w>": 7}
+        merges = [("h", "e"), ("e", "l"), ("l", "l"), ("l", "o"), ("o", "</w>")]
+
+        with self.assertRaises(KeyError):
+            text_to_token_sequence("hello", {"tokens": vocab, "merges": merges})
 
 
 if __name__ == "__main__":
