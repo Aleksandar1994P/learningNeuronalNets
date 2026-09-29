@@ -63,6 +63,24 @@ class TestBPEHelpers(unittest.TestCase):
         with self.assertRaises(KeyError):
             text_to_token_sequence("hello", {"tokens": vocab, "merges": merges})
 
+    def test_layer_norm_backward_returns_finite_gradients(self):
+        from trainSchoolTransformer import layer_norm_backward
+        import numpy as np
+
+        x = np.array([[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]], dtype=np.float64)
+        gamma = np.array([1.0, 1.0, 1.0], dtype=np.float64)
+        beta = np.zeros(3, dtype=np.float64)
+        dout = np.ones_like(x)
+
+        dx, dgamma, dbeta = layer_norm_backward(dout, x, gamma, beta)
+
+        self.assertEqual(dx.shape, x.shape)
+        self.assertEqual(dgamma.shape, gamma.shape)
+        self.assertEqual(dbeta.shape, beta.shape)
+        self.assertTrue(np.all(np.isfinite(dx)))
+        self.assertTrue(np.all(np.isfinite(dgamma)))
+        self.assertTrue(np.all(np.isfinite(dbeta)))
+
 
 if __name__ == "__main__":
     unittest.main()

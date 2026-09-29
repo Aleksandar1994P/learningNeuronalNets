@@ -302,9 +302,24 @@ def layer_norm(x, gamma, beta, eps=1e-5):
     x_norm = (x - mu) / np.sqrt(var + eps)
     return gamma * x_norm + beta
 
-def feed_forward(x):
-	hidden = relu(x @ w1 + b1)
-	return hidden @ w2 + b2
+
+def layer_norm_backward(dout, x, gamma, beta, eps=1e-5):
+    """Backward pass for layer normalization on the last axis."""
+    mu = x.mean(axis=-1, keepdims=True)
+    var = x.var(axis=-1, keepdims=True)
+    x_hat = (x - mu) / np.sqrt(var + eps)
+
+    dgamma = np.sum(dout * x_hat, axis=tuple(range(dout.ndim - 1)))
+    dbeta = np.sum(dout, axis=tuple(range(dout.ndim - 1)))
+
+    dx_hat = dout * gamma
+    n = x.shape[-1]
+    dx = (gamma / np.sqrt(var + eps)) * (
+        (dx_hat * n) - np.sum(dx_hat, axis=-1, keepdims=True)
+        - x_hat * np.sum(dx_hat * x_hat, axis=-1, keepdims=True)
+    ) / n
+    return dx, dgamma, dbeta
+
 
 if __name__ == "__main__":
     vocab = load_vocabulary()
@@ -335,11 +350,14 @@ if __name__ == "__main__":
     # Residual + LayerNorm #1
     x = layer_norm(embedded_inputs + attn_out, gamma1, beta1)
 
-	# --- Feed-forward block ---
-    ffn_out = feed_forward(x)
+    # --- Feed-forward block ---
+    ff_hidden_pre = x @ w1 + b1
+    ff_hidden = relu(ff_hidden_pre)
+    ff_output = ff_hidden @ w2 + b2
 
     # Residual + LayerNorm #2
-    x = layer_norm(x + ffn_out, gamma2, beta2)
+    ff_input = x + ff_output
+    x = layer_norm(ff_input, gamma2, beta2)
 
     # --- Output prediction ---
     logits = x @ w_out                 # (seq_len, vocab_size)
@@ -351,4 +369,47 @@ if __name__ == "__main__":
     print("Predicted IDs:", predicted_ids)
     print("Predicted tokens:", predicted_tokens)
     print("Next token:", predicted_tokens[-1])
+
+    # Compare each prediction with the next token in the input sequence.
+    if len(token_ids) > 1:
+        target_ids = np.array(token_ids[1:])
+        target_probs = probs[:-1, target_ids]
+        error = -np.mean(np.log(np.clip(target_probs, 1e-12, 1.0)))
+
+        gradient_logits = probs[:-1].copy()
+        gradient_logits[np.arange(len(target_ids)), target_ids] -= 1
+        gradient_logits /= len(target_ids)
+
+        # Output projection: logits = x @ w_out
+        gradient_w_out = x[:-1].T @ gradient_logits
+        d_x = gradient_logits @ w_out.T
+
+        # LayerNorm #2: x = layer_norm(x + ff_output, gamma2, beta2)
+        d_ff_input, d_gamma2, d_beta2 = layer_norm_backward(d_x, ff_input[:-1], gamma2, beta2)
+
+        # Feed-forward output: ff_output = ff_hidden @ w2 + b2
+        gradient_w2 = ff_hidden[:-1].T @ d_ff_input
+        gradient_b2 = d_ff_input.sum(axis=0)
+
+        d_ff_hidden = d_ff_input @ w2.T
+        d_ff_hidden_pre = d_ff_hidden * (ff_hidden_pre[:-1] > 0)
+
+        # Feed-forward input: ff_hidden_pre = x @ w1 + b1
+        gradient_w1 = x[:-1].T @ d_ff_hidden_pre
+        gradient_b1 = d_ff_hidden_pre.sum(axis=0)
+
+        # Apply the next-layer updates in the same way the output layer was updated.
+        w_out -= 0.01 * gradient_w_out
+        w2 -= 0.01 * gradient_w2
+        b2 -= 0.01 * gradient_b2
+        w1 -= 0.01 * gradient_w1
+        b1 -= 0.01 * gradient_b1
+        gamma2 -= 0.01 * d_gamma2
+        beta2 -= 0.01 * d_beta2
+
+        print("Cross-entropy error:", error)
+        print("Gradient w_out norm:", np.linalg.norm(gradient_w_out))
+        print("Gradient w2 norm:", np.linalg.norm(gradient_w2))
+        print("Gradient w1 norm:", np.linalg.norm(gradient_w1))
+
 	
