@@ -314,11 +314,18 @@ def layer_norm_backward(dout, x, gamma, beta, eps=1e-5):
 
     dx_hat = dout * gamma
     n = x.shape[-1]
-    dx = (gamma / np.sqrt(var + eps)) * (
+    dx = (1.0 / np.sqrt(var + eps)) * (
         (dx_hat * n) - np.sum(dx_hat, axis=-1, keepdims=True)
         - x_hat * np.sum(dx_hat * x_hat, axis=-1, keepdims=True)
     ) / n
     return dx, dgamma, dbeta
+
+
+def softmax_backward(softmax_out, dout, axis=-1):
+    """Numerically stable backward pass for softmax."""
+    dx = softmax_out * dout
+    dx = dx - softmax_out * np.sum(dx, axis=axis, keepdims=True)
+    return dx
 
 
 if __name__ == "__main__":
@@ -337,7 +344,8 @@ if __name__ == "__main__":
     embedded_inputs = np.array(embedded_inputs)                         # (seq_len, d_model)
     embedded_inputs = embedded_inputs + pos_embedding_table[:len(embedded_inputs)]
 
-    # --- Self-attention block ---
+	# --- Transformer block begins ---
+	# --- Attention block begins ---
     Q = embedded_inputs @ wQ
     K = embedded_inputs @ wK
     V = embedded_inputs @ wV
@@ -346,6 +354,7 @@ if __name__ == "__main__":
     scores = np.where(scores == 0, -np.inf, scores)  # don't forget to mask BEFORE softmax
     weights = softmax(scores, axis=-1)
     attn_out = weights @ V
+	# --- Attention block ends ---
 
     # Residual + LayerNorm #1
     x = layer_norm(embedded_inputs + attn_out, gamma1, beta1)
@@ -358,6 +367,7 @@ if __name__ == "__main__":
     # Residual + LayerNorm #2
     ff_input = x + ff_output
     x = layer_norm(ff_input, gamma2, beta2)
+	# --- Transformer block ends ---
 
     # --- Output prediction ---
     logits = x @ w_out                 # (seq_len, vocab_size)
@@ -373,43 +383,102 @@ if __name__ == "__main__":
     # Compare each prediction with the next token in the input sequence.
     if len(token_ids) > 1:
         target_ids = np.array(token_ids[1:])
-        target_probs = probs[:-1, target_ids]
+        effective_input = embedded_inputs[:-1]
+
+        # Re-run the block on the effective training window so the gradients match the positions
+        # used by the next-token loss.
+        Q = effective_input @ wQ
+        K = effective_input @ wK
+        V = effective_input @ wV
+        scores = Q @ K.T / np.sqrt(d_model)
+        causal_mask = np.tril(np.ones_like(scores, dtype=bool))
+        scores = np.where(causal_mask, scores, -np.inf)
+        weights = softmax(scores, axis=-1)
+        attn_out = weights @ V
+
+        residual1 = effective_input + attn_out
+        x1 = layer_norm(residual1, gamma1, beta1)
+
+        ff_hidden_pre = x1 @ w1 + b1
+        ff_hidden = relu(ff_hidden_pre)
+        ff_output = ff_hidden @ w2 + b2
+        ff_input = x1 + ff_output
+        x = layer_norm(ff_input, gamma2, beta2)
+        logits = x @ w_out
+        probs = softmax(logits, axis=-1)
+
+        target_probs = probs[np.arange(len(target_ids)), target_ids]
         error = -np.mean(np.log(np.clip(target_probs, 1e-12, 1.0)))
 
-        gradient_logits = probs[:-1].copy()
+        gradient_logits = probs.copy()
         gradient_logits[np.arange(len(target_ids)), target_ids] -= 1
         gradient_logits /= len(target_ids)
 
         # Output projection: logits = x @ w_out
-        gradient_w_out = x[:-1].T @ gradient_logits
+        gradient_w_out = x.T @ gradient_logits
         d_x = gradient_logits @ w_out.T
 
         # LayerNorm #2: x = layer_norm(x + ff_output, gamma2, beta2)
-        d_ff_input, d_gamma2, d_beta2 = layer_norm_backward(d_x, ff_input[:-1], gamma2, beta2)
+        d_ff_input, d_gamma2, d_beta2 = layer_norm_backward(d_x, ff_input, gamma2, beta2)
 
         # Feed-forward output: ff_output = ff_hidden @ w2 + b2
-        gradient_w2 = ff_hidden[:-1].T @ d_ff_input
+        gradient_w2 = ff_hidden.T @ d_ff_input
         gradient_b2 = d_ff_input.sum(axis=0)
 
         d_ff_hidden = d_ff_input @ w2.T
-        d_ff_hidden_pre = d_ff_hidden * (ff_hidden_pre[:-1] > 0)
+        d_ff_hidden_pre = d_ff_hidden * (ff_hidden_pre > 0)
 
         # Feed-forward input: ff_hidden_pre = x @ w1 + b1
-        gradient_w1 = x[:-1].T @ d_ff_hidden_pre
+        gradient_w1 = x1.T @ d_ff_hidden_pre
         gradient_b1 = d_ff_hidden_pre.sum(axis=0)
 
-        # Apply the next-layer updates in the same way the output layer was updated.
-        w_out -= 0.01 * gradient_w_out
-        w2 -= 0.01 * gradient_w2
-        b2 -= 0.01 * gradient_b2
-        w1 -= 0.01 * gradient_w1
-        b1 -= 0.01 * gradient_b1
-        gamma2 -= 0.01 * d_gamma2
-        beta2 -= 0.01 * d_beta2
+        # Residual connection before LayerNorm #2.
+        d_x1 = d_ff_input
+
+        # LayerNorm #1: x1 = layer_norm(effective_input + attn_out, gamma1, beta1)
+        d_residual1, d_gamma1, d_beta1 = layer_norm_backward(d_x1, residual1, gamma1, beta1)
+        d_attn_out = d_residual1
+
+        # Attention weights: attn_out = weights @ V, with weights = softmax(scores)
+        dV = weights.T @ d_attn_out
+        d_weights = d_attn_out @ V.T
+        d_scores = softmax_backward(weights, d_weights, axis=-1)
+        d_scores = np.where(np.isfinite(scores), d_scores, 0.0)
+
+        dQ = d_scores @ K / np.sqrt(d_model)
+        dK = d_scores.T @ Q / np.sqrt(d_model)
+
+        gradient_wQ = effective_input.T @ dQ
+        gradient_wK = effective_input.T @ dK
+        gradient_wV = effective_input.T @ dV
+
+        # Residual path from the attention block back to the embedding inputs.
+        d_effective_input = d_residual1 + dQ @ wQ.T + dK @ wK.T + dV @ wV.T
+
+        embedding_grad = np.zeros_like(embedding_vector)
+        for token_index, token_id in enumerate(token_ids[:-1]):
+            embedding_grad[token_id] += d_effective_input[token_index]
+
+        # Update all trainable parameters seen in this forward pass.
+        learning_rate = 0.01
+        embedding_vector -= learning_rate * embedding_grad
+        w_out -= learning_rate * gradient_w_out
+        w2 -= learning_rate * gradient_w2
+        b2 -= learning_rate * gradient_b2
+        w1 -= learning_rate * gradient_w1
+        b1 -= learning_rate * gradient_b1
+        wQ -= learning_rate * gradient_wQ
+        wK -= learning_rate * gradient_wK
+        wV -= learning_rate * gradient_wV
+        gamma2 -= learning_rate * d_gamma2
+        beta2 -= learning_rate * d_beta2
+        gamma1 -= learning_rate * d_gamma1
+        beta1 -= learning_rate * d_beta1
 
         print("Cross-entropy error:", error)
         print("Gradient w_out norm:", np.linalg.norm(gradient_w_out))
         print("Gradient w2 norm:", np.linalg.norm(gradient_w2))
         print("Gradient w1 norm:", np.linalg.norm(gradient_w1))
-
-	
+        print("Gradient wQ norm:", np.linalg.norm(gradient_wQ))
+        print("Gradient wK norm:", np.linalg.norm(gradient_wK))
+        print("Gradient wV norm:", np.linalg.norm(gradient_wV))
