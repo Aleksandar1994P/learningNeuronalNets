@@ -1,15 +1,28 @@
+import csv
+import json
+import io
+import tempfile
 import unittest
+from contextlib import redirect_stdout
+from pathlib import Path
+from unittest.mock import patch
 
 import numpy as np
 
 from trainSchoolTransformer import (
     build_sinusoidal_table,
+    initialize_parameters,
+    generate_continuation,
     layer_norm,
     layer_norm_backward,
+    load_checkpoint,
     merge_pair_tokens,
     relu,
+    save_checkpoint,
     softmax,
     text_to_token_sequence,
+    train_model,
+    train_step,
 )
 
 
@@ -221,6 +234,205 @@ class TestBPEHelpers(unittest.TestCase):
         self.assertTrue(np.isfinite(error))
         self.assertTrue(np.all(np.isfinite(gradient_w2)))
         self.assertTrue(np.all(np.isfinite(gradient_w1)))
+
+    def test_train_model_filters_txt_with_bpe_and_saves_checkpoint(self):
+        vocabulary = {
+            "tokens": {"a": 0, "b": 1, "</w>": 2, "a</w>": 3, "b</w>": 4},
+            "merges": [["a", "</w>"], ["b", "</w>"]],
+        }
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            temp_path = Path(temp_dir)
+            vocabulary_path = temp_path / "vocabulary.json"
+            text_path = temp_path / "wikipedia.txt"
+            checkpoint_dir = temp_path / "output"
+            latest_checkpoint_path = checkpoint_dir / "latest_checkpoint.npz"
+            best_checkpoint_path = checkpoint_dir / "best_checkpoint.npz"
+            vocabulary_path.write_text(json.dumps(vocabulary), encoding="utf-8")
+            text_path.write_text("A! B 123 A\nB", encoding="utf-8")
+
+            output = io.StringIO()
+            with redirect_stdout(output):
+                training = train_model(
+                    text_file=text_path,
+                    vocabulary_file=vocabulary_path,
+                    max_tokens=8,
+                    sequence_length=2,
+                    d_model=4,
+                    seed=1,
+                    checkpoint_dir=checkpoint_dir,
+                    inference_phrases=("a", "b"),
+                )
+
+            self.assertEqual(training["tokens_seen"], 4)
+            self.assertEqual(training["training_tokens_seen"], 2)
+            self.assertEqual(training["validation_tokens_seen"], 2)
+            self.assertEqual(training["steps"], 1)
+            self.assertEqual(len(training["losses"]), 1)
+            self.assertEqual(len(training["validation_losses"]), 1)
+            self.assertEqual(training["best_validation_loss"], training["validation_losses"][0])
+            self.assertTrue(np.all(np.isfinite(training["losses"])))
+            self.assertTrue(np.all(np.isfinite(training["validation_losses"])))
+            log_lines = output.getvalue().splitlines()
+            self.assertEqual(len(log_lines), 3)
+            self.assertIn("Epoch 1/1", log_lines[0])
+            self.assertIn("steps=1", log_lines[0])
+            self.assertIn("train_loss=", log_lines[0])
+            self.assertIn("validation_loss=", log_lines[0])
+            self.assertIn("learning_rate=", log_lines[0])
+            self.assertIn("Inference: 'a' ->", log_lines[1])
+            self.assertIn("Inference: 'b' ->", log_lines[2])
+            for checkpoint_path in (latest_checkpoint_path, best_checkpoint_path):
+                self.assertTrue(checkpoint_path.is_file())
+                with np.load(checkpoint_path) as saved_parameters:
+                    self.assertIn("embedding", saved_parameters.files)
+
+            log_paths = list(checkpoint_dir.glob("training_log_*.csv"))
+            self.assertEqual(len(log_paths), 1)
+            with log_paths[0].open("r", newline="", encoding="utf-8") as log_file:
+                rows = list(csv.DictReader(log_file))
+            self.assertEqual(len(rows), 1)
+            self.assertEqual(rows[0]["epoch"], "1")
+            self.assertIn("train_loss", rows[0])
+            self.assertIn("validation_loss", rows[0])
+            self.assertIn("prediction_a", rows[0])
+            self.assertIn("prediction_b", rows[0])
+
+            with redirect_stdout(io.StringIO()):
+                train_model(
+                    text_file=text_path,
+                    vocabulary_file=vocabulary_path,
+                    max_tokens=8,
+                    sequence_length=2,
+                    d_model=4,
+                    seed=1,
+                    checkpoint_dir=checkpoint_dir,
+                    inference_phrases=(),
+                )
+            self.assertEqual(len(list(checkpoint_dir.glob("training_log_*.csv"))), 2)
+
+    def test_save_and_load_checkpoint_round_trip(self):
+        parameters = initialize_parameters(vocab_size=5, d_model=4, seed=3)
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            checkpoint_path = Path(temp_dir) / "nested" / "model.npz"
+            save_checkpoint(checkpoint_path, parameters)
+
+            loaded_parameters = load_checkpoint(checkpoint_path, parameters)
+
+            self.assertEqual(set(loaded_parameters), set(parameters))
+            for key in parameters:
+                np.testing.assert_array_equal(loaded_parameters[key], parameters[key])
+
+    def test_train_model_saves_checkpoint_from_lowest_validation_loss(self):
+        vocabulary = {
+            "tokens": {"a": 0, "b": 1, "</w>": 2, "a</w>": 3, "b</w>": 4},
+            "merges": [["a", "</w>"], ["b", "</w>"]],
+        }
+        validation_losses = iter([0.9, 0.5, 0.7])
+
+        def fake_train_step(token_ids, parameters, positions, learning_rate):
+            if learning_rate == 0:
+                return next(validation_losses)
+            parameters["b2"][0] += 1
+            return 5.0
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            temp_path = Path(temp_dir)
+            vocabulary_path = temp_path / "vocabulary.json"
+            text_path = temp_path / "training.txt"
+            checkpoint_dir = temp_path / "checkpoints"
+            vocabulary_path.write_text(json.dumps(vocabulary), encoding="utf-8")
+            text_path.write_text("A B A B", encoding="utf-8")
+
+            with patch("trainSchoolTransformer.train_step", side_effect=fake_train_step):
+                training = train_model(
+                    text_file=text_path,
+                    vocabulary_file=vocabulary_path,
+                    max_tokens=8,
+                    sequence_length=2,
+                    epochs=3,
+                    d_model=4,
+                    seed=1,
+                    checkpoint_dir=checkpoint_dir,
+                    inference_phrases=(),
+                )
+
+            initial_parameters = initialize_parameters(vocab_size=5, d_model=4, seed=1)
+            best_parameters = load_checkpoint(
+                checkpoint_dir / "best_checkpoint.npz", initial_parameters
+            )
+            latest_parameters = load_checkpoint(
+                checkpoint_dir / "latest_checkpoint.npz", initial_parameters
+            )
+
+            self.assertEqual(training["best_validation_loss"], 0.5)
+            self.assertEqual(float(best_parameters["b2"][0]), 2.0)
+            self.assertEqual(float(latest_parameters["b2"][0]), 3.0)
+
+    def test_load_checkpoint_rejects_missing_parameter_keys(self):
+        parameters = initialize_parameters(vocab_size=5, d_model=4, seed=3)
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            checkpoint_path = Path(temp_dir) / "model.npz"
+            np.savez_compressed(checkpoint_path, embedding=parameters["embedding"])
+
+            with self.assertRaisesRegex(ValueError, "Missing keys"):
+                load_checkpoint(checkpoint_path, parameters)
+
+    def test_load_checkpoint_rejects_wrong_parameter_shape(self):
+        parameters = initialize_parameters(vocab_size=5, d_model=4, seed=3)
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            checkpoint_path = Path(temp_dir) / "model.npz"
+            wrong_parameters = {
+                key: np.zeros((1,), dtype=np.float32) if key == "embedding"
+                else value
+                for key, value in parameters.items()
+            }
+            np.savez_compressed(checkpoint_path, **wrong_parameters)
+
+            with self.assertRaisesRegex(ValueError, "Invalid checkpoint shape"):
+                load_checkpoint(checkpoint_path, parameters)
+
+    def test_train_step_updates_parameters_and_returns_finite_loss(self):
+        parameters = initialize_parameters(vocab_size=5, d_model=4, seed=3)
+        original_w_out = parameters["w_out"].copy()
+        positions = build_sinusoidal_table(2, 4)
+
+        loss = train_step([0, 1, 2], parameters, positions, learning_rate=0.001)
+
+        self.assertTrue(np.isfinite(loss))
+        self.assertFalse(np.array_equal(parameters["w_out"], original_w_out))
+
+    def test_train_step_reduces_loss_on_same_tiny_batch(self):
+        parameters = initialize_parameters(vocab_size=5, d_model=4, seed=3)
+        positions = build_sinusoidal_table(2, 4)
+        token_ids = [0, 1, 2]
+
+        loss_before = train_step(token_ids, parameters, positions, learning_rate=0.0)
+        train_step(token_ids, parameters, positions, learning_rate=0.001)
+        loss_after = train_step(token_ids, parameters, positions, learning_rate=0.0)
+
+        self.assertLess(loss_after, loss_before)
+
+    def test_generate_continuation_predicts_requested_number_of_tokens(self):
+        vocabulary = {
+            "tokens": {"a": 0, "b": 1, "</w>": 2, "a</w>": 3, "b</w>": 4},
+            "merges": [["a", "</w>"], ["b", "</w>"]],
+        }
+        parameters = initialize_parameters(vocab_size=5, d_model=4, seed=3)
+
+        with patch(
+            "trainSchoolTransformer._predict_next_token_id",
+            side_effect=[3, 4, 3, 4, 3],
+        ) as predict_next_token:
+            continuation = generate_continuation(
+                "a", vocabulary, parameters, sequence_length=2, max_new_tokens=5
+            )
+
+        self.assertEqual(predict_next_token.call_count, 5)
+        self.assertEqual(continuation, "a b a b a")
 
 
 if __name__ == "__main__":

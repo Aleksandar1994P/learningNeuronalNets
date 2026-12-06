@@ -1,3 +1,5 @@
+import csv
+from datetime import datetime
 from email.mime import text
 from pathlib import Path
 from collections import Counter
@@ -7,6 +9,14 @@ import re
 
 import numpy as np
 from numpy import inf
+
+DEFAULT_INFERENCE_PHRASES = (
+    "I went to",
+    "The weather was",
+    "People in the",
+    "One of the",
+    "At the end of",
+)
 
 '''
                          DECODER-ONLY TRANSFORMER
@@ -274,28 +284,6 @@ def build_sinusoidal_table(max_seq_len, d_model):
 
     return pos_embedding_table
 
-d_model = 16
-pos_embedding_table = build_sinusoidal_table(32, d_model)   # fixed, never updated
-
-embedding_vector = np.random.randn(len(load_vocabulary()), d_model).astype(np.float32)
-wQ = np.random.randn(d_model, d_model).astype(np.float32)
-wK = np.random.randn(d_model, d_model).astype(np.float32)
-wV = np.random.randn(d_model, d_model).astype(np.float32)
-
-# Transformer feed-forward and output parameters.
-ffn_dim = 4 * d_model
-w1 = np.random.randn(d_model, ffn_dim).astype(np.float32)
-b1 = np.zeros(ffn_dim, dtype=np.float32)
-w2 = np.random.randn(ffn_dim, d_model).astype(np.float32)
-b2 = np.zeros(d_model, dtype=np.float32)
-w_out = np.random.randn(d_model, len(load_vocabulary())).astype(np.float32)
-
-# LayerNorm starts as an identity transform and is learned during training.
-gamma1 = np.ones(d_model, dtype=np.float32)
-beta1 = np.zeros(d_model, dtype=np.float32)
-gamma2 = np.ones(d_model, dtype=np.float32)
-beta2 = np.zeros(d_model, dtype=np.float32)
-
 def layer_norm(x, gamma, beta, eps=1e-5):
     mu = x.mean(axis=-1, keepdims=True)
     var = x.var(axis=-1, keepdims=True)
@@ -328,157 +316,435 @@ def softmax_backward(softmax_out, dout, axis=-1):
     return dx
 
 
-if __name__ == "__main__":
-    vocab = load_vocabulary()
-    token_ids = text_to_token_sequence("hello world", vocab)
-    print(token_ids)
+def initialize_parameters(vocab_size, d_model=16, seed=None):
+    """Create trainable Transformer parameters with variance-scaled weights."""
+    rng = np.random.default_rng(seed)
+    ffn_dim = 4 * d_model
 
-    id_to_token = {v: k for k, v in vocab.items()}
+    def weight(shape, fan_in, fan_out):
+        scale = np.sqrt(2.0 / (fan_in + fan_out))
+        return rng.normal(0.0, scale, shape).astype(np.float32)
 
-    embedded_inputs = []
-    for token_id in token_ids:
-        print(f"Token ID: {token_id}, Token: {id_to_token[token_id]}")
-        print(f"Embedding Vector: {embedding_vector[token_id]}")
-        embedded_inputs.append(embedding_vector[token_id])
+    return {
+        "embedding": rng.normal(0.0, 0.02, (vocab_size, d_model)).astype(np.float32),
+        "wQ": weight((d_model, d_model), d_model, d_model),
+        "wK": weight((d_model, d_model), d_model, d_model),
+        "wV": weight((d_model, d_model), d_model, d_model),
+        "w1": weight((d_model, ffn_dim), d_model, ffn_dim),
+        "b1": np.zeros(ffn_dim, dtype=np.float32),
+        "w2": weight((ffn_dim, d_model), ffn_dim, d_model),
+        "b2": np.zeros(d_model, dtype=np.float32),
+        "w_out": weight((d_model, vocab_size), d_model, vocab_size),
+        "gamma1": np.ones(d_model, dtype=np.float32),
+        "beta1": np.zeros(d_model, dtype=np.float32),
+        "gamma2": np.ones(d_model, dtype=np.float32),
+        "beta2": np.zeros(d_model, dtype=np.float32),
+    }
 
-    embedded_inputs = np.array(embedded_inputs)                         # (seq_len, d_model)
-    embedded_inputs = embedded_inputs + pos_embedding_table[:len(embedded_inputs)]
 
-	# --- Transformer block begins ---
-	# --- Attention block begins ---
-    Q = embedded_inputs @ wQ
-    K = embedded_inputs @ wK
-    V = embedded_inputs @ wV
+def save_checkpoint(checkpoint_file, parameters):
+    """Save model parameters to a compressed NumPy checkpoint."""
+    if checkpoint_file is None:
+        raise ValueError("checkpoint_file must not be None.")
+    if not isinstance(parameters, dict) or not parameters:
+        raise ValueError("parameters must be a non-empty dictionary.")
+
+    checkpoint_path = Path(checkpoint_file)
+    checkpoint_path.parent.mkdir(parents=True, exist_ok=True)
+    np.savez_compressed(checkpoint_path, **parameters)
+
+
+def load_checkpoint(checkpoint_file, parameters):
+    """Load model parameters from a checkpoint and validate them against the model."""
+    if checkpoint_file is None:
+        raise ValueError("checkpoint_file must not be None.")
+    if not isinstance(parameters, dict) or not parameters:
+        raise ValueError("parameters must be a non-empty dictionary.")
+
+    checkpoint_path = Path(checkpoint_file)
+    if not checkpoint_path.is_file():
+        raise FileNotFoundError(f"Checkpoint file not found: {checkpoint_path}")
+
+    with np.load(checkpoint_path, allow_pickle=False) as checkpoint:
+        expected_keys = set(parameters)
+        checkpoint_keys = set(checkpoint.files)
+        if checkpoint_keys != expected_keys:
+            missing = sorted(expected_keys - checkpoint_keys)
+            unexpected = sorted(checkpoint_keys - expected_keys)
+            raise ValueError(
+                f"Invalid checkpoint. Missing keys: {missing}; unexpected keys: {unexpected}"
+            )
+
+        loaded_parameters = {}
+        for key in parameters:
+            saved_array = checkpoint[key]
+            if saved_array.shape != parameters[key].shape:
+                raise ValueError(
+                    f"Invalid checkpoint shape for {key}: expected "
+                    f"{parameters[key].shape}, got {saved_array.shape}"
+                )
+            loaded_parameters[key] = np.asarray(saved_array, dtype=np.float32)
+
+    return loaded_parameters
+
+
+def train_step(token_ids, parameters, pos_embedding_table, learning_rate):
+    """Run one causal next-token training step and update parameters in place."""
+    token_ids = np.asarray(token_ids, dtype=np.int64)
+    if token_ids.ndim != 1 or len(token_ids) < 2:
+        raise ValueError("A training step requires at least two token IDs.")
+
+    d_model = parameters["embedding"].shape[1]
+    input_ids = token_ids[:-1]
+    target_ids = token_ids[1:]
+    embedded_inputs = parameters["embedding"][input_ids] + pos_embedding_table[:len(input_ids)]
+
+    Q = embedded_inputs @ parameters["wQ"]
+    K = embedded_inputs @ parameters["wK"]
+    V = embedded_inputs @ parameters["wV"]
     scores = Q @ K.T / np.sqrt(d_model)
-    scores = np.tril(scores)          # mask future positions (causal)
-    scores = np.where(scores == 0, -np.inf, scores)  # don't forget to mask BEFORE softmax
+    causal_mask = np.tril(np.ones_like(scores, dtype=bool))
+    scores = np.where(causal_mask, scores, -np.inf)
     weights = softmax(scores, axis=-1)
     attn_out = weights @ V
-	# --- Attention block ends ---
 
-    # Residual + LayerNorm #1
-    x = layer_norm(embedded_inputs + attn_out, gamma1, beta1)
-
-    # --- Feed-forward block ---
-    ff_hidden_pre = x @ w1 + b1
+    residual1 = embedded_inputs + attn_out
+    x1 = layer_norm(residual1, parameters["gamma1"], parameters["beta1"])
+    ff_hidden_pre = x1 @ parameters["w1"] + parameters["b1"]
     ff_hidden = relu(ff_hidden_pre)
-    ff_output = ff_hidden @ w2 + b2
+    ff_output = ff_hidden @ parameters["w2"] + parameters["b2"]
+    ff_input = x1 + ff_output
+    x = layer_norm(ff_input, parameters["gamma2"], parameters["beta2"])
+    probs = softmax(x @ parameters["w_out"], axis=-1)
 
-    # Residual + LayerNorm #2
-    ff_input = x + ff_output
-    x = layer_norm(ff_input, gamma2, beta2)
-	# --- Transformer block ends ---
+    error = -np.mean(np.log(np.clip(probs[np.arange(len(target_ids)), target_ids], 1e-12, 1.0)))
+    gradient_logits = probs.copy()
+    gradient_logits[np.arange(len(target_ids)), target_ids] -= 1
+    gradient_logits /= len(target_ids)
 
-    # --- Output prediction ---
-    logits = x @ w_out                 # (seq_len, vocab_size)
-    probs = softmax(logits, axis=-1)
-    predicted_ids = np.argmax(probs, axis=-1)
-    predicted_tokens = [id_to_token[token_id] for token_id in predicted_ids]
+    gradient_w_out = x.T @ gradient_logits
+    d_x = gradient_logits @ parameters["w_out"].T
+    d_ff_input, d_gamma2, d_beta2 = layer_norm_backward(
+        d_x, ff_input, parameters["gamma2"], parameters["beta2"]
+    )
 
-    print(embedded_inputs.shape)   # (seq_len, d_model) — this is your model input
-    print("Predicted IDs:", predicted_ids)
-    print("Predicted tokens:", predicted_tokens)
-    print("Next token:", predicted_tokens[-1])
+    gradient_w2 = ff_hidden.T @ d_ff_input
+    gradient_b2 = d_ff_input.sum(axis=0)
+    d_ff_hidden_pre = (d_ff_input @ parameters["w2"].T) * (ff_hidden_pre > 0)
+    gradient_w1 = x1.T @ d_ff_hidden_pre
+    gradient_b1 = d_ff_hidden_pre.sum(axis=0)
 
-    # Compare each prediction with the next token in the input sequence.
-    if len(token_ids) > 1:
-        target_ids = np.array(token_ids[1:])
-        effective_input = embedded_inputs[:-1]
+    # The input to the feed-forward sublayer also receives the residual gradient.
+    d_x1 = d_ff_input + d_ff_hidden_pre @ parameters["w1"].T
+    d_residual1, d_gamma1, d_beta1 = layer_norm_backward(
+        d_x1, residual1, parameters["gamma1"], parameters["beta1"]
+    )
 
-        # Re-run the block on the effective training window so the gradients match the positions
-        # used by the next-token loss.
-        Q = effective_input @ wQ
-        K = effective_input @ wK
-        V = effective_input @ wV
-        scores = Q @ K.T / np.sqrt(d_model)
-        causal_mask = np.tril(np.ones_like(scores, dtype=bool))
-        scores = np.where(causal_mask, scores, -np.inf)
-        weights = softmax(scores, axis=-1)
-        attn_out = weights @ V
+    dV = weights.T @ d_residual1
+    d_weights = d_residual1 @ V.T
+    d_scores = softmax_backward(weights, d_weights, axis=-1)
+    d_scores = np.where(causal_mask, d_scores, 0.0)
+    dQ = d_scores @ K / np.sqrt(d_model)
+    dK = d_scores.T @ Q / np.sqrt(d_model)
 
-        residual1 = effective_input + attn_out
-        x1 = layer_norm(residual1, gamma1, beta1)
+    gradients = {
+        "embedding": np.zeros_like(parameters["embedding"]),
+        "wQ": embedded_inputs.T @ dQ,
+        "wK": embedded_inputs.T @ dK,
+        "wV": embedded_inputs.T @ dV,
+        "w1": gradient_w1,
+        "b1": gradient_b1,
+        "w2": gradient_w2,
+        "b2": gradient_b2,
+        "w_out": gradient_w_out,
+        "gamma1": d_gamma1,
+        "beta1": d_beta1,
+        "gamma2": d_gamma2,
+        "beta2": d_beta2,
+    }
+    d_embedded_inputs = (
+        d_residual1
+        + dQ @ parameters["wQ"].T
+        + dK @ parameters["wK"].T
+        + dV @ parameters["wV"].T
+    )
+    np.add.at(gradients["embedding"], input_ids, d_embedded_inputs)
 
-        ff_hidden_pre = x1 @ w1 + b1
-        ff_hidden = relu(ff_hidden_pre)
-        ff_output = ff_hidden @ w2 + b2
-        ff_input = x1 + ff_output
-        x = layer_norm(ff_input, gamma2, beta2)
-        logits = x @ w_out
-        probs = softmax(logits, axis=-1)
+    for name, gradient in gradients.items():
+        parameters[name] -= learning_rate * gradient
 
-        target_probs = probs[np.arange(len(target_ids)), target_ids]
-        error = -np.mean(np.log(np.clip(target_probs, 1e-12, 1.0)))
+    return float(error)
 
-        gradient_logits = probs.copy()
-        gradient_logits[np.arange(len(target_ids)), target_ids] -= 1
-        gradient_logits /= len(target_ids)
 
-        # Output projection: logits = x @ w_out
-        gradient_w_out = x.T @ gradient_logits
-        d_x = gradient_logits @ w_out.T
+def _predict_next_token_id(token_ids, parameters, pos_embedding_table):
+    """Return the greedy next-token prediction for an encoded context."""
+    token_ids = np.asarray(token_ids, dtype=np.int64)
+    if token_ids.ndim != 1 or len(token_ids) < 1:
+        raise ValueError("Inference requires at least one input token.")
+    token_ids = token_ids[-len(pos_embedding_table):]
+    d_model = parameters["embedding"].shape[1]
+    embedded_inputs = (
+        parameters["embedding"][token_ids] + pos_embedding_table[:len(token_ids)]
+    )
 
-        # LayerNorm #2: x = layer_norm(x + ff_output, gamma2, beta2)
-        d_ff_input, d_gamma2, d_beta2 = layer_norm_backward(d_x, ff_input, gamma2, beta2)
+    Q = embedded_inputs @ parameters["wQ"]
+    K = embedded_inputs @ parameters["wK"]
+    V = embedded_inputs @ parameters["wV"]
+    scores = Q @ K.T / np.sqrt(d_model)
+    causal_mask = np.tril(np.ones_like(scores, dtype=bool))
+    weights = softmax(np.where(causal_mask, scores, -np.inf), axis=-1)
+    attn_out = weights @ V
 
-        # Feed-forward output: ff_output = ff_hidden @ w2 + b2
-        gradient_w2 = ff_hidden.T @ d_ff_input
-        gradient_b2 = d_ff_input.sum(axis=0)
+    residual1 = embedded_inputs + attn_out
+    x1 = layer_norm(residual1, parameters["gamma1"], parameters["beta1"])
+    ff_hidden = relu(x1 @ parameters["w1"] + parameters["b1"])
+    ff_output = ff_hidden @ parameters["w2"] + parameters["b2"]
+    x = layer_norm(x1 + ff_output, parameters["gamma2"], parameters["beta2"])
+    return int(np.argmax((x @ parameters["w_out"])[-1]))
 
-        d_ff_hidden = d_ff_input @ w2.T
-        d_ff_hidden_pre = d_ff_hidden * (ff_hidden_pre > 0)
 
-        # Feed-forward input: ff_hidden_pre = x @ w1 + b1
-        gradient_w1 = x1.T @ d_ff_hidden_pre
-        gradient_b1 = d_ff_hidden_pre.sum(axis=0)
+def decode_token_sequence(token_ids, vocabulary):
+    token_by_id = {token_id: token for token, token_id in vocabulary["tokens"].items()}
+    missing_ids = sorted(set(token_ids) - set(token_by_id))
+    if missing_ids:
+        raise ValueError(f"Token IDs are missing from the vocabulary: {missing_ids}")
+    return "".join(token_by_id[token_id] for token_id in token_ids).replace("</w>", " ").strip()
 
-        # Residual connection before LayerNorm #2.
-        d_x1 = d_ff_input
 
-        # LayerNorm #1: x1 = layer_norm(effective_input + attn_out, gamma1, beta1)
-        d_residual1, d_gamma1, d_beta1 = layer_norm_backward(d_x1, residual1, gamma1, beta1)
-        d_attn_out = d_residual1
+def generate_continuation(text, vocabulary, parameters, sequence_length=32, max_new_tokens=5):
+    """Generate a greedy continuation of up to max_new_tokens BPE tokens."""
+    if sequence_length < 1:
+        raise ValueError("sequence_length must be at least 1.")
+    if max_new_tokens < 1:
+        raise ValueError("max_new_tokens must be at least 1.")
 
-        # Attention weights: attn_out = weights @ V, with weights = softmax(scores)
-        dV = weights.T @ d_attn_out
-        d_weights = d_attn_out @ V.T
-        d_scores = softmax_backward(weights, d_weights, axis=-1)
-        d_scores = np.where(np.isfinite(scores), d_scores, 0.0)
+    token_ids = text_to_token_sequence(text, vocabulary)
+    if not token_ids:
+        raise ValueError("The inference prompt must produce at least one token.")
 
-        dQ = d_scores @ K / np.sqrt(d_model)
-        dK = d_scores.T @ Q / np.sqrt(d_model)
+    d_model = parameters["embedding"].shape[1]
+    pos_embedding_table = build_sinusoidal_table(sequence_length, d_model)
+    generated_token_ids = []
+    for _ in range(max_new_tokens):
+        next_token_id = _predict_next_token_id(
+            token_ids, parameters, pos_embedding_table
+        )
+        generated_token_ids.append(next_token_id)
+        token_ids.append(next_token_id)
 
-        gradient_wQ = effective_input.T @ dQ
-        gradient_wK = effective_input.T @ dK
-        gradient_wV = effective_input.T @ dV
+    return decode_token_sequence(generated_token_ids, vocabulary)
 
-        # Residual path from the attention block back to the embedding inputs.
-        d_effective_input = d_residual1 + dQ @ wQ.T + dK @ wK.T + dV @ wV.T
 
-        embedding_grad = np.zeros_like(embedding_vector)
-        for token_index, token_id in enumerate(token_ids[:-1]):
-            embedding_grad[token_id] += d_effective_input[token_index]
+def _iter_training_text(text_file=None, max_articles=100):
+    """Yield TXT lines or streamed Wikipedia articles for BPE tokenization."""
+    if text_file is not None:
+        path = Path(text_file)
+        if not path.is_file():
+            raise FileNotFoundError(f"Training text file not found: {path}")
+        with path.open("r", encoding="utf-8") as text_stream:
+            for line in text_stream:
+                yield _ascii_only(line)
+        return
 
-        # Update all trainable parameters seen in this forward pass.
-        learning_rate = 0.01
-        embedding_vector -= learning_rate * embedding_grad
-        w_out -= learning_rate * gradient_w_out
-        w2 -= learning_rate * gradient_w2
-        b2 -= learning_rate * gradient_b2
-        w1 -= learning_rate * gradient_w1
-        b1 -= learning_rate * gradient_b1
-        wQ -= learning_rate * gradient_wQ
-        wK -= learning_rate * gradient_wK
-        wV -= learning_rate * gradient_wV
-        gamma2 -= learning_rate * d_gamma2
-        beta2 -= learning_rate * d_beta2
-        gamma1 -= learning_rate * d_gamma1
-        beta1 -= learning_rate * d_beta1
+    from datasets import load_dataset
 
-        print("Cross-entropy error:", error)
-        print("Gradient w_out norm:", np.linalg.norm(gradient_w_out))
-        print("Gradient w2 norm:", np.linalg.norm(gradient_w2))
-        print("Gradient w1 norm:", np.linalg.norm(gradient_w1))
-        print("Gradient wQ norm:", np.linalg.norm(gradient_wQ))
-        print("Gradient wK norm:", np.linalg.norm(gradient_wK))
-        print("Gradient wV norm:", np.linalg.norm(gradient_wV))
+    output_path = Path(r"E:\huggingface\wikipedia")
+    output_path.mkdir(parents=True, exist_ok=True)
+    dataset = load_dataset(
+        "wikimedia/wikipedia",
+        "20231101.en",
+        split="train",
+        streaming=True,
+        cache_dir=str(output_path),
+    )
+    for article_index, article in enumerate(dataset):
+        if article_index >= max_articles:
+            break
+        text = _ascii_only(article.get("text", "") or "")
+        if text:
+            yield text
+
+
+def train_model(
+    text_file=None,
+    vocabulary_file=r"E:\huggingface\wikipedia\vocabulary.json",
+    max_tokens=32768,
+    sequence_length=32,
+    epochs=1,
+    learning_rate=0.001,
+    d_model=16,
+    max_articles=100,
+    seed=42,
+    checkpoint_dir=None,
+    validation_fraction=0.1,
+    inference_phrases=DEFAULT_INFERENCE_PHRASES,
+):
+    """Train on a bounded Wikipedia TXT/dataset sample using the saved BPE vocabulary."""
+    if max_tokens < 2:
+        raise ValueError("max_tokens must be at least 2.")
+    if sequence_length < 1:
+        raise ValueError("sequence_length must be at least 1.")
+    if epochs < 1:
+        raise ValueError("epochs must be at least 1.")
+    if learning_rate <= 0:
+        raise ValueError("learning_rate must be positive.")
+    if max_articles < 1:
+        raise ValueError("max_articles must be at least 1.")
+    if not 0 <= validation_fraction < 1:
+        raise ValueError("validation_fraction must be at least 0 and less than 1.")
+
+    output_dir = Path(checkpoint_dir) if checkpoint_dir is not None else None
+    latest_checkpoint_path = None
+    best_checkpoint_path = None
+    training_log_path = None
+    if output_dir is not None:
+        output_dir.mkdir(parents=True, exist_ok=True)
+        latest_checkpoint_path = output_dir / "latest_checkpoint.npz"
+        best_checkpoint_path = output_dir / "best_checkpoint.npz"
+        timestamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+        training_log_path = output_dir / f"training_log_{timestamp}.csv"
+
+    vocabulary = load_vocabulary(vocabulary_file, return_payload=True)
+    token_map = vocabulary.get("tokens", {})
+    if not token_map or not all(isinstance(token_id, int) for token_id in token_map.values()):
+        raise ValueError("Vocabulary must contain a non-empty tokens map with integer IDs.")
+    vocab_size = max(token_map.values()) + 1
+    parameters = initialize_parameters(vocab_size, d_model=d_model, seed=seed)
+
+    if latest_checkpoint_path is not None and latest_checkpoint_path.is_file():
+        parameters = load_checkpoint(latest_checkpoint_path, parameters)
+
+    token_ids = []
+    for text in _iter_training_text(text_file=text_file, max_articles=max_articles):
+        token_ids.extend(text_to_token_sequence(text, vocabulary))
+        if len(token_ids) >= max_tokens:
+            token_ids = token_ids[:max_tokens]
+            break
+    if len(token_ids) < 2:
+        raise ValueError("Training data produced fewer than two BPE tokens.")
+
+    validation_token_count = 0
+    if validation_fraction > 0:
+        if len(token_ids) < 4:
+            raise ValueError("At least four tokens are required for a training/validation split.")
+        validation_token_count = max(2, int(len(token_ids) * validation_fraction))
+        if validation_token_count > len(token_ids) - 2:
+            raise ValueError("The validation split must leave at least two training tokens.")
+
+    training_token_ids = token_ids[:-validation_token_count] if validation_token_count else token_ids
+    validation_token_ids = token_ids[-validation_token_count:] if validation_token_count else []
+
+    sequence_length = min(sequence_length, len(training_token_ids) - 1)
+    pos_embedding_table = build_sinusoidal_table(sequence_length, d_model)
+    losses = []
+    validation_losses = []
+    best_validation_loss = None
+    epoch_records = []
+    for epoch in range(epochs):
+        epoch_losses = []
+        for start in range(0, len(training_token_ids) - 1, sequence_length):
+            batch_token_ids = training_token_ids[start:start + sequence_length + 1]
+            if len(batch_token_ids) >= 2:
+                loss = train_step(
+                    batch_token_ids, parameters, pos_embedding_table, learning_rate
+                )
+                losses.append(loss)
+                epoch_losses.append(loss)
+
+        log_line = (
+            f"Epoch {epoch + 1}/{epochs} | steps={len(epoch_losses)} | "
+            f"train_loss={np.mean(epoch_losses):.6f}"
+        )
+        validation_loss = None
+        if validation_token_ids:
+            epoch_validation_losses = []
+            for start in range(0, len(validation_token_ids) - 1, sequence_length):
+                batch_token_ids = validation_token_ids[start:start + sequence_length + 1]
+                if len(batch_token_ids) >= 2:
+                    epoch_validation_losses.append(
+                        train_step(
+                            batch_token_ids, parameters, pos_embedding_table, learning_rate=0.0
+                        )
+                    )
+            validation_loss = float(np.mean(epoch_validation_losses))
+            validation_losses.append(validation_loss)
+            log_line += f" | validation_loss={validation_loss:.6f}"
+            if best_validation_loss is None or validation_loss < best_validation_loss:
+                best_validation_loss = validation_loss
+                if best_checkpoint_path is not None:
+                    save_checkpoint(best_checkpoint_path, parameters)
+        print(f"{log_line} | learning_rate={learning_rate:g}")
+        epoch_record = {
+            "epoch": epoch + 1,
+            "steps": len(epoch_losses),
+            "train_loss": float(np.mean(epoch_losses)),
+            "validation_loss": validation_loss,
+            "learning_rate": learning_rate,
+        }
+        for phrase in inference_phrases:
+            continuation = generate_continuation(
+                phrase,
+                vocabulary,
+                parameters,
+                sequence_length=sequence_length,
+                max_new_tokens=5,
+            )
+            print(f"Inference: {phrase!r} -> {continuation!r}")
+            epoch_record[f"prediction_{phrase}"] = continuation
+        epoch_records.append(epoch_record)
+
+    if output_dir is not None:
+        save_checkpoint(latest_checkpoint_path, parameters)
+        fieldnames = [
+            "epoch",
+            "steps",
+            "train_loss",
+            "validation_loss",
+            "learning_rate",
+            *[f"prediction_{phrase}" for phrase in inference_phrases],
+        ]
+        with training_log_path.open("w", newline="", encoding="utf-8") as log_file:
+            writer = csv.DictWriter(log_file, fieldnames=fieldnames)
+            writer.writeheader()
+            writer.writerows(epoch_records)
+
+    return {
+        "parameters": parameters,
+        "losses": losses,
+        "tokens_seen": len(token_ids),
+        "training_tokens_seen": len(training_token_ids),
+        "validation_tokens_seen": len(validation_token_ids),
+        "validation_losses": validation_losses,
+        "best_validation_loss": best_validation_loss,
+        "steps": len(losses),
+    }
+
+
+if __name__ == "__main__":
+    import argparse
+
+    parser = argparse.ArgumentParser(description="Train the small Wikipedia Transformer.")
+    parser.add_argument("--text-file", help="UTF-8 Wikipedia TXT file; defaults to streamed Wikipedia.")
+    parser.add_argument("--vocabulary-file", default=r"E:\huggingface\wikipedia\vocabulary.json")
+    parser.add_argument("--max-tokens", type=int, default=32768)
+    parser.add_argument("--sequence-length", type=int, default=32)
+    parser.add_argument("--epochs", type=int, default=1000)
+    parser.add_argument(
+        "--checkpoint-dir",
+        default=r"E:\huggingface\wikipedia\school_transformer_32k",
+        help="Folder for latest/best checkpoints and the per-epoch CSV log.",
+    )
+    args = parser.parse_args()
+
+    training = train_model(
+        text_file=args.text_file,
+        vocabulary_file=args.vocabulary_file,
+        max_tokens=args.max_tokens,
+        sequence_length=args.sequence_length,
+        epochs=args.epochs,
+        checkpoint_dir=args.checkpoint_dir,
+    )
+    print(
+        f"Training complete: {training['steps']} steps, "
+        f"{training['tokens_seen']} tokens, final loss {training['losses'][-1]:.4f}"
+    )
