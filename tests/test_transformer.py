@@ -11,28 +11,31 @@ from unittest.mock import Mock, patch
 import numpy as np
 import cupy as cp
 
-from trainSchoolTransformer import (
-    _compute_gradients,
-    initialize_adam_state,
-    _load_or_create_token_cache,
+from main import train_model
+from src.transformer.cache import (
     _get_git_metadata,
     _iter_training_text,
+    _load_or_create_token_cache,
+)
+from src.transformer.checkpoint import load_checkpoint, save_checkpoint
+from src.transformer.constants import TOKENIZATION_CACHE_VERSION
+from src.transformer.tokenizer import BPETokenizer
+from src.transformer.model import (
+    _compute_gradients,
     _predict_next_token_id,
-    TOKENIZATION_CACHE_VERSION,
     build_sinusoidal_table,
     evaluate_loss,
     initialize_parameters,
     generate_continuation,
     layer_norm,
     layer_norm_backward,
-    load_checkpoint,
-    merge_pair_tokens,
     relu,
-    save_checkpoint,
     softmax,
+)
+from src.transformer.optimizer import initialize_adam_state, train_step
+from src.transformer.tokenizer import (
+    merge_pair_tokens,
     text_to_token_sequence,
-    train_model,
-    train_step,
 )
 
 
@@ -49,7 +52,7 @@ class TestBPEHelpers(unittest.TestCase):
     def test_git_metadata_reports_revision_and_worktree_dirty_state(self):
         for status_output, expected_dirty in (("", False), (" M model.py\n", True)):
             with self.subTest(expected_dirty=expected_dirty), patch(
-                "trainSchoolTransformer.subprocess.run",
+                "src.transformer.cache.subprocess.run",
                 side_effect=[
                     Mock(stdout="abc123\n"),
                     Mock(stdout=status_output),
@@ -109,6 +112,18 @@ class TestBPEHelpers(unittest.TestCase):
 
         payload = {"tokens": vocab, "merges": merges}
         self.assertEqual(text_to_token_sequence("hello world", payload), [12, 17])
+
+    def test_bpe_tokenizer_encodes_and_reuses_word_cache(self):
+        vocabulary = {
+            "tokens": {"a": 0, "b": 1, "</w>": 2, "ab": 3, "ab</w>": 4},
+            "merges": [("a", "b"), ("ab", "</w>")],
+        }
+        tokenizer = BPETokenizer(vocabulary)
+        word_cache = {}
+
+        self.assertEqual(tokenizer.encode("AB", word_cache=word_cache), [4])
+        self.assertEqual(tokenizer.encode("ab", word_cache=word_cache), [4])
+        self.assertEqual(word_cache, {"ab": [4]})
 
     def test_text_to_token_sequence_raises_when_symbols_are_missing(self):
         vocab = {"h": 0, "e": 1, "l": 2, "o": 3, "</w>": 7}
@@ -195,7 +210,7 @@ class TestBPEHelpers(unittest.TestCase):
         self.assertLess(np.linalg.norm(dx - numeric_dx), 1e-3)
 
     def test_causal_attention_maks_future_positions_invisible(self):
-        from trainSchoolTransformer import softmax
+        from src.transformer.model import softmax
 
         scores = np.array([
             [0.5, 0.2, 0.1],
@@ -281,7 +296,7 @@ class TestBPEHelpers(unittest.TestCase):
 
             output = io.StringIO()
             with patch(
-                "trainSchoolTransformer._iter_training_text",
+                "src.transformer.cache._iter_training_text",
                 return_value=iter(["A! B 123 A\nB"]),
             ), redirect_stdout(output):
                 training = train_model(
@@ -404,7 +419,7 @@ class TestBPEHelpers(unittest.TestCase):
 
             first_output = io.StringIO()
             with patch(
-                "trainSchoolTransformer._iter_training_text",
+                "src.transformer.cache._iter_training_text",
                 return_value=iter(["A B"]),
             ), redirect_stdout(first_output):
                 first_tokens, first_cache_path, first_word_cache_path = (
@@ -435,7 +450,7 @@ class TestBPEHelpers(unittest.TestCase):
             self.assertTrue(first_word_cache_path.is_file())
             cache_hit_output = io.StringIO()
             with patch(
-                "trainSchoolTransformer._iter_training_text",
+                "src.transformer.cache._iter_training_text",
                 side_effect=AssertionError("cache should avoid tokenizing again"),
             ), redirect_stdout(cache_hit_output):
                 cached_tokens, cached_path, cached_word_cache_path = _load_or_create_token_cache(
@@ -448,10 +463,10 @@ class TestBPEHelpers(unittest.TestCase):
             self.assertEqual(first_word_cache_path, cached_word_cache_path)
 
             with patch(
-                "trainSchoolTransformer._iter_training_text",
+                "src.transformer.cache._iter_training_text",
                 return_value=iter(["B A"]),
             ), patch(
-                "trainSchoolTransformer.merge_pair_tokens",
+                "src.transformer.tokenizer.merge_pair_tokens",
                 side_effect=AssertionError("word cache should avoid BPE merges"),
             ):
                 changed_tokens, changed_cache_path, changed_word_cache_path = (
@@ -482,10 +497,10 @@ class TestBPEHelpers(unittest.TestCase):
 
             output = io.StringIO()
             with patch(
-                "trainSchoolTransformer._iter_training_text",
+                "src.transformer.cache._iter_training_text",
                 return_value=text_then_fail(),
             ), patch(
-                "trainSchoolTransformer.TOKENIZATION_CHECKPOINT_INTERVAL", 2
+                "src.transformer.cache.TOKENIZATION_CHECKPOINT_INTERVAL", 2
             ), redirect_stdout(output), self.assertRaisesRegex(
                 RuntimeError, "simulated tokenization interruption"
             ):
@@ -512,7 +527,7 @@ class TestBPEHelpers(unittest.TestCase):
             return_value=({"text": "article"} for _ in range(101))
         )
         with patch.dict(sys.modules, {"datasets": dataset_module}), patch(
-            "trainSchoolTransformer.Path.mkdir"
+            "src.transformer.cache.Path.mkdir"
         ):
             articles = list(_iter_training_text())
 
@@ -531,7 +546,7 @@ class TestBPEHelpers(unittest.TestCase):
             vocabulary_path.write_text(json.dumps(vocabulary), encoding="utf-8")
 
             with patch(
-                "trainSchoolTransformer._iter_training_text",
+                "src.transformer.cache._iter_training_text",
                 side_effect=lambda: iter(["A B"]),
             ):
                 full_tokens, full_cache_path, full_word_cache_path = (
@@ -623,11 +638,11 @@ class TestBPEHelpers(unittest.TestCase):
             save_checkpoint(input_checkpoint_path, starting_parameters)
 
             with patch(
-                "trainSchoolTransformer.train_step", side_effect=fake_train_step
+                "main.train_step", side_effect=fake_train_step
             ), patch(
-                "trainSchoolTransformer.evaluate_loss", side_effect=fake_evaluate_loss
+                "main.evaluate_loss", side_effect=fake_evaluate_loss
             ), patch(
-                "trainSchoolTransformer._iter_training_text",
+                "src.transformer.cache._iter_training_text",
                 return_value=iter(["A B A B"]),
             ):
                 training = train_model(
@@ -823,7 +838,7 @@ class TestBPEHelpers(unittest.TestCase):
         parameters = initialize_parameters(vocab_size=5, d_model=4, seed=3)
 
         with patch(
-            "trainSchoolTransformer._predict_next_token_id",
+            "src.transformer.model._predict_next_token_id",
             side_effect=[3, 4, 3, 4, 3],
         ) as predict_next_token:
             continuation = generate_continuation(
