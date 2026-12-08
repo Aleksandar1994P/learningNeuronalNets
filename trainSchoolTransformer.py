@@ -1,12 +1,24 @@
 import csv
 from datetime import datetime
 from email.mime import text
-from pathlib import Path
 from collections import Counter
 import heapq
 import json
+import os
+from pathlib import Path
 import re
+import tempfile
 
+CUDA_STORAGE_DIR = Path(r"E:\huggingface\wikipedia")
+if CUDA_STORAGE_DIR.is_dir():
+    CUDA_TEMP_DIR = CUDA_STORAGE_DIR / "temp"
+    CUDA_TEMP_DIR.mkdir(parents=True, exist_ok=True)
+    os.environ["TEMP"] = str(CUDA_TEMP_DIR)
+    os.environ["TMP"] = str(CUDA_TEMP_DIR)
+    tempfile.tempdir = str(CUDA_TEMP_DIR)
+    os.environ["CUPY_CACHE_DIR"] = str(CUDA_STORAGE_DIR / "cupy_cache")
+
+import cupy as cp
 import numpy as np
 from numpy import inf
 
@@ -71,13 +83,15 @@ Input: character ids, e.g. [ 'h','e','l','l' ]  (seq_len = 4)
         taken from the LAST position's output
 '''
 def relu(x):
-	return np.maximum(0, x)
+	xp = cp.get_array_module(x)
+	return xp.maximum(0, x)
 
 def softmax(x, axis=-1):
 	"""Compute the softmax of each element along an axis of X."""
-	x_max = np.max(x, axis=axis, keepdims=True)
-	e_x = np.exp(x - x_max)
-	return e_x / np.sum(e_x, axis=axis, keepdims=True)
+	xp = cp.get_array_module(x)
+	x_max = xp.max(x, axis=axis, keepdims=True)
+	e_x = xp.exp(x - x_max)
+	return e_x / xp.sum(e_x, axis=axis, keepdims=True)
 
 def _ascii_only(text):
 	"""Keep only extended ASCII characters (0-255) and remove everything else."""
@@ -285,34 +299,37 @@ def build_sinusoidal_table(max_seq_len, d_model):
     return pos_embedding_table
 
 def layer_norm(x, gamma, beta, eps=1e-5):
+    xp = cp.get_array_module(x)
     mu = x.mean(axis=-1, keepdims=True)
     var = x.var(axis=-1, keepdims=True)
-    x_norm = (x - mu) / np.sqrt(var + eps)
+    x_norm = (x - mu) / xp.sqrt(var + eps)
     return gamma * x_norm + beta
 
 
 def layer_norm_backward(dout, x, gamma, beta, eps=1e-5):
     """Backward pass for layer normalization on the last axis."""
+    xp = cp.get_array_module(x)
     mu = x.mean(axis=-1, keepdims=True)
     var = x.var(axis=-1, keepdims=True)
-    x_hat = (x - mu) / np.sqrt(var + eps)
+    x_hat = (x - mu) / xp.sqrt(var + eps)
 
-    dgamma = np.sum(dout * x_hat, axis=tuple(range(dout.ndim - 1)))
-    dbeta = np.sum(dout, axis=tuple(range(dout.ndim - 1)))
+    dgamma = xp.sum(dout * x_hat, axis=tuple(range(dout.ndim - 1)))
+    dbeta = xp.sum(dout, axis=tuple(range(dout.ndim - 1)))
 
     dx_hat = dout * gamma
     n = x.shape[-1]
-    dx = (1.0 / np.sqrt(var + eps)) * (
-        (dx_hat * n) - np.sum(dx_hat, axis=-1, keepdims=True)
-        - x_hat * np.sum(dx_hat * x_hat, axis=-1, keepdims=True)
+    dx = (1.0 / xp.sqrt(var + eps)) * (
+        (dx_hat * n) - xp.sum(dx_hat, axis=-1, keepdims=True)
+        - x_hat * xp.sum(dx_hat * x_hat, axis=-1, keepdims=True)
     ) / n
     return dx, dgamma, dbeta
 
 
 def softmax_backward(softmax_out, dout, axis=-1):
     """Numerically stable backward pass for softmax."""
+    xp = cp.get_array_module(softmax_out)
     dx = softmax_out * dout
-    dx = dx - softmax_out * np.sum(dx, axis=axis, keepdims=True)
+    dx = dx - softmax_out * xp.sum(dx, axis=axis, keepdims=True)
     return dx
 
 
@@ -351,7 +368,11 @@ def save_checkpoint(checkpoint_file, parameters):
 
     checkpoint_path = Path(checkpoint_file)
     checkpoint_path.parent.mkdir(parents=True, exist_ok=True)
-    np.savez_compressed(checkpoint_path, **parameters)
+    cpu_parameters = {
+        name: cp.asnumpy(value) if isinstance(value, cp.ndarray) else value
+        for name, value in parameters.items()
+    }
+    np.savez_compressed(checkpoint_path, **cpu_parameters)
 
 
 def load_checkpoint(checkpoint_file, parameters):
@@ -388,25 +409,28 @@ def load_checkpoint(checkpoint_file, parameters):
     return loaded_parameters
 
 
-def train_step(token_ids, parameters, pos_embedding_table, learning_rate):
-    """Run one causal next-token training step and update parameters in place."""
-    token_ids = np.asarray(token_ids, dtype=np.int64)
+def _forward_pass(token_ids, parameters, pos_embedding_table):
+    xp = cp.get_array_module(parameters["embedding"])
+    token_ids = xp.asarray(token_ids, dtype=xp.int64)
     if token_ids.ndim != 1 or len(token_ids) < 2:
-        raise ValueError("A training step requires at least two token IDs.")
+        raise ValueError("A forward pass requires at least two token IDs.")
 
     d_model = parameters["embedding"].shape[1]
     input_ids = token_ids[:-1]
     target_ids = token_ids[1:]
     embedded_inputs = parameters["embedding"][input_ids] + pos_embedding_table[:len(input_ids)]
 
+    # Transformer block starts.
+    # Attention sublayer starts.
     Q = embedded_inputs @ parameters["wQ"]
     K = embedded_inputs @ parameters["wK"]
     V = embedded_inputs @ parameters["wV"]
-    scores = Q @ K.T / np.sqrt(d_model)
-    causal_mask = np.tril(np.ones_like(scores, dtype=bool))
-    scores = np.where(causal_mask, scores, -np.inf)
+    scores = Q @ K.T / xp.sqrt(d_model)
+    causal_mask = xp.tril(xp.ones_like(scores, dtype=bool))
+    scores = xp.where(causal_mask, scores, -xp.inf)
     weights = softmax(scores, axis=-1)
     attn_out = weights @ V
+    # Attention sublayer ends.
 
     residual1 = embedded_inputs + attn_out
     x1 = layer_norm(residual1, parameters["gamma1"], parameters["beta1"])
@@ -415,11 +439,65 @@ def train_step(token_ids, parameters, pos_embedding_table, learning_rate):
     ff_output = ff_hidden @ parameters["w2"] + parameters["b2"]
     ff_input = x1 + ff_output
     x = layer_norm(ff_input, parameters["gamma2"], parameters["beta2"])
+    # Transformer block ends; x is the block output.
     probs = softmax(x @ parameters["w_out"], axis=-1)
 
-    error = -np.mean(np.log(np.clip(probs[np.arange(len(target_ids)), target_ids], 1e-12, 1.0)))
+    error = -xp.mean(xp.log(xp.clip(
+        probs[xp.arange(len(target_ids)), target_ids], 1e-12, 1.0
+    )))
+
+    return {
+        "xp": xp,
+        "input_ids": input_ids,
+        "target_ids": target_ids,
+        "embedded_inputs": embedded_inputs,
+        "Q": Q,
+        "K": K,
+        "V": V,
+        "causal_mask": causal_mask,
+        "weights": weights,
+        "residual1": residual1,
+        "x1": x1,
+        "ff_hidden_pre": ff_hidden_pre,
+        "ff_hidden": ff_hidden,
+        "ff_input": ff_input,
+        "x": x,
+        "probs": probs,
+        "error": error,
+    }
+
+
+def evaluate_loss(token_ids, parameters, pos_embedding_table):
+    """Compute causal next-token loss without updating model parameters."""
+    forward = _forward_pass(token_ids, parameters, pos_embedding_table)
+    error = forward["error"]
+    return float(error.item()) if forward["xp"] is cp else float(error)
+
+
+def train_step(token_ids, parameters, pos_embedding_table, learning_rate):
+    """Run one causal next-token training step and update parameters in place."""
+    forward = _forward_pass(token_ids, parameters, pos_embedding_table)
+    xp = forward["xp"]
+    d_model = parameters["embedding"].shape[1]
+    input_ids = forward["input_ids"]
+    target_ids = forward["target_ids"]
+    embedded_inputs = forward["embedded_inputs"]
+    Q = forward["Q"]
+    K = forward["K"]
+    V = forward["V"]
+    causal_mask = forward["causal_mask"]
+    weights = forward["weights"]
+    residual1 = forward["residual1"]
+    x1 = forward["x1"]
+    ff_hidden_pre = forward["ff_hidden_pre"]
+    ff_hidden = forward["ff_hidden"]
+    ff_input = forward["ff_input"]
+    x = forward["x"]
+    probs = forward["probs"]
+    error = forward["error"]
+
     gradient_logits = probs.copy()
-    gradient_logits[np.arange(len(target_ids)), target_ids] -= 1
+    gradient_logits[xp.arange(len(target_ids)), target_ids] -= 1
     gradient_logits /= len(target_ids)
 
     gradient_w_out = x.T @ gradient_logits
@@ -443,12 +521,12 @@ def train_step(token_ids, parameters, pos_embedding_table, learning_rate):
     dV = weights.T @ d_residual1
     d_weights = d_residual1 @ V.T
     d_scores = softmax_backward(weights, d_weights, axis=-1)
-    d_scores = np.where(causal_mask, d_scores, 0.0)
-    dQ = d_scores @ K / np.sqrt(d_model)
-    dK = d_scores.T @ Q / np.sqrt(d_model)
+    d_scores = xp.where(causal_mask, d_scores, 0.0)
+    dQ = d_scores @ K / xp.sqrt(d_model)
+    dK = d_scores.T @ Q / xp.sqrt(d_model)
 
     gradients = {
-        "embedding": np.zeros_like(parameters["embedding"]),
+        "embedding": xp.zeros_like(parameters["embedding"]),
         "wQ": embedded_inputs.T @ dQ,
         "wK": embedded_inputs.T @ dK,
         "wV": embedded_inputs.T @ dV,
@@ -468,17 +546,18 @@ def train_step(token_ids, parameters, pos_embedding_table, learning_rate):
         + dK @ parameters["wK"].T
         + dV @ parameters["wV"].T
     )
-    np.add.at(gradients["embedding"], input_ids, d_embedded_inputs)
+    xp.add.at(gradients["embedding"], input_ids, d_embedded_inputs)
 
     for name, gradient in gradients.items():
         parameters[name] -= learning_rate * gradient
 
-    return float(error)
+    return float(error.item()) if xp is cp else float(error)
 
 
 def _predict_next_token_id(token_ids, parameters, pos_embedding_table):
     """Return the greedy next-token prediction for an encoded context."""
-    token_ids = np.asarray(token_ids, dtype=np.int64)
+    xp = cp.get_array_module(parameters["embedding"])
+    token_ids = xp.asarray(token_ids, dtype=xp.int64)
     if token_ids.ndim != 1 or len(token_ids) < 1:
         raise ValueError("Inference requires at least one input token.")
     token_ids = token_ids[-len(pos_embedding_table):]
@@ -490,9 +569,9 @@ def _predict_next_token_id(token_ids, parameters, pos_embedding_table):
     Q = embedded_inputs @ parameters["wQ"]
     K = embedded_inputs @ parameters["wK"]
     V = embedded_inputs @ parameters["wV"]
-    scores = Q @ K.T / np.sqrt(d_model)
-    causal_mask = np.tril(np.ones_like(scores, dtype=bool))
-    weights = softmax(np.where(causal_mask, scores, -np.inf), axis=-1)
+    scores = Q @ K.T / xp.sqrt(d_model)
+    causal_mask = xp.tril(xp.ones_like(scores, dtype=bool))
+    weights = softmax(xp.where(causal_mask, scores, -xp.inf), axis=-1)
     attn_out = weights @ V
 
     residual1 = embedded_inputs + attn_out
@@ -500,7 +579,7 @@ def _predict_next_token_id(token_ids, parameters, pos_embedding_table):
     ff_hidden = relu(x1 @ parameters["w1"] + parameters["b1"])
     ff_output = ff_hidden @ parameters["w2"] + parameters["b2"]
     x = layer_norm(x1 + ff_output, parameters["gamma2"], parameters["beta2"])
-    return int(np.argmax((x @ parameters["w_out"])[-1]))
+    return int(xp.argmax((x @ parameters["w_out"])[-1]).item())
 
 
 def decode_token_sequence(token_ids, vocabulary):
@@ -523,7 +602,8 @@ def generate_continuation(text, vocabulary, parameters, sequence_length=32, max_
         raise ValueError("The inference prompt must produce at least one token.")
 
     d_model = parameters["embedding"].shape[1]
-    pos_embedding_table = build_sinusoidal_table(sequence_length, d_model)
+    xp = cp.get_array_module(parameters["embedding"])
+    pos_embedding_table = xp.asarray(build_sinusoidal_table(sequence_length, d_model))
     generated_token_ids = []
     for _ in range(max_new_tokens):
         next_token_id = _predict_next_token_id(
@@ -576,10 +656,11 @@ def train_model(
     max_articles=100,
     seed=42,
     checkpoint_dir=None,
+    input_checkpoint_file=None,
     validation_fraction=0.1,
     inference_phrases=DEFAULT_INFERENCE_PHRASES,
 ):
-    """Train on a bounded Wikipedia TXT/dataset sample using the saved BPE vocabulary."""
+    """Train using BPE vocabulary; save each run under a timestamped output folder."""
     if max_tokens < 2:
         raise ValueError("max_tokens must be at least 2.")
     if sequence_length < 1:
@@ -593,15 +674,23 @@ def train_model(
     if not 0 <= validation_fraction < 1:
         raise ValueError("validation_fraction must be at least 0 and less than 1.")
 
-    output_dir = Path(checkpoint_dir) if checkpoint_dir is not None else None
+    try:
+        if cp.cuda.runtime.getDeviceCount() < 1:
+            raise RuntimeError("CuPy training requires an available CUDA GPU.")
+    except cp.cuda.runtime.CUDARuntimeError as exc:
+        raise RuntimeError("CuPy could not access a CUDA GPU for training.") from exc
+
+    output_root = Path(checkpoint_dir) if checkpoint_dir is not None else None
+    output_dir = None
     latest_checkpoint_path = None
     best_checkpoint_path = None
     training_log_path = None
-    if output_dir is not None:
-        output_dir.mkdir(parents=True, exist_ok=True)
-        latest_checkpoint_path = output_dir / "latest_checkpoint.npz"
-        best_checkpoint_path = output_dir / "best_checkpoint.npz"
+    if output_root is not None:
+        output_root.mkdir(parents=True, exist_ok=True)
         timestamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+        output_dir = output_root / timestamp
+        output_dir.mkdir()
+        latest_checkpoint_path = output_dir / "latest_checkpoint.npz"
         training_log_path = output_dir / f"training_log_{timestamp}.csv"
 
     vocabulary = load_vocabulary(vocabulary_file, return_payload=True)
@@ -611,8 +700,9 @@ def train_model(
     vocab_size = max(token_map.values()) + 1
     parameters = initialize_parameters(vocab_size, d_model=d_model, seed=seed)
 
-    if latest_checkpoint_path is not None and latest_checkpoint_path.is_file():
-        parameters = load_checkpoint(latest_checkpoint_path, parameters)
+    if input_checkpoint_file is not None:
+        parameters = load_checkpoint(input_checkpoint_file, parameters)
+    parameters = {name: cp.asarray(value) for name, value in parameters.items()}
 
     token_ids = []
     for text in _iter_training_text(text_file=text_file, max_articles=max_articles):
@@ -635,7 +725,7 @@ def train_model(
     validation_token_ids = token_ids[-validation_token_count:] if validation_token_count else []
 
     sequence_length = min(sequence_length, len(training_token_ids) - 1)
-    pos_embedding_table = build_sinusoidal_table(sequence_length, d_model)
+    pos_embedding_table = cp.asarray(build_sinusoidal_table(sequence_length, d_model))
     losses = []
     validation_losses = []
     best_validation_loss = None
@@ -662,16 +752,17 @@ def train_model(
                 batch_token_ids = validation_token_ids[start:start + sequence_length + 1]
                 if len(batch_token_ids) >= 2:
                     epoch_validation_losses.append(
-                        train_step(
-                            batch_token_ids, parameters, pos_embedding_table, learning_rate=0.0
-                        )
+                        evaluate_loss(batch_token_ids, parameters, pos_embedding_table)
                     )
             validation_loss = float(np.mean(epoch_validation_losses))
             validation_losses.append(validation_loss)
             log_line += f" | validation_loss={validation_loss:.6f}"
             if best_validation_loss is None or validation_loss < best_validation_loss:
                 best_validation_loss = validation_loss
-                if best_checkpoint_path is not None:
+                if output_dir is not None:
+                    for old_best_checkpoint in output_dir.glob("best_checkpoint*.npz"):
+                        old_best_checkpoint.unlink()
+                    best_checkpoint_path = output_dir / f"best_checkpoint_epoch_{epoch + 1}.npz"
                     save_checkpoint(best_checkpoint_path, parameters)
         print(f"{log_line} | learning_rate={learning_rate:g}")
         epoch_record = {
@@ -716,6 +807,9 @@ def train_model(
         "validation_tokens_seen": len(validation_token_ids),
         "validation_losses": validation_losses,
         "best_validation_loss": best_validation_loss,
+        "best_checkpoint_path": str(best_checkpoint_path) if best_checkpoint_path is not None else None,
+        "latest_checkpoint_path": str(latest_checkpoint_path) if latest_checkpoint_path is not None else None,
+        "run_dir": str(output_dir) if output_dir is not None else None,
         "steps": len(losses),
     }
 
@@ -726,13 +820,18 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Train the small Wikipedia Transformer.")
     parser.add_argument("--text-file", help="UTF-8 Wikipedia TXT file; defaults to streamed Wikipedia.")
     parser.add_argument("--vocabulary-file", default=r"E:\huggingface\wikipedia\vocabulary.json")
-    parser.add_argument("--max-tokens", type=int, default=32768)
-    parser.add_argument("--sequence-length", type=int, default=32)
+    parser.add_argument("--max-tokens", type=int, default=527680)
+    parser.add_argument("--sequence-length", type=int, default=512)
     parser.add_argument("--epochs", type=int, default=1000)
     parser.add_argument(
         "--checkpoint-dir",
         default=r"E:\huggingface\wikipedia\school_transformer_32k",
-        help="Folder for latest/best checkpoints and the per-epoch CSV log.",
+        help="Parent folder for timestamped training runs.",
+    )
+    parser.add_argument(
+        "--input-checkpoint-file",
+        default=r"E:\huggingface\wikipedia\school_transformer_32k\latest_checkpoint.npz",
+        help="Optional checkpoint file to load as the starting model weights.",
     )
     args = parser.parse_args()
 
@@ -743,6 +842,7 @@ if __name__ == "__main__":
         sequence_length=args.sequence_length,
         epochs=args.epochs,
         checkpoint_dir=args.checkpoint_dir,
+        input_checkpoint_file=args.input_checkpoint_file,
     )
     print(
         f"Training complete: {training['steps']} steps, "

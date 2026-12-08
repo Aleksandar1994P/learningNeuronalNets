@@ -8,9 +8,11 @@ from pathlib import Path
 from unittest.mock import patch
 
 import numpy as np
+import cupy as cp
 
 from trainSchoolTransformer import (
     build_sinusoidal_table,
+    evaluate_loss,
     initialize_parameters,
     generate_continuation,
     layer_norm,
@@ -246,8 +248,6 @@ class TestBPEHelpers(unittest.TestCase):
             vocabulary_path = temp_path / "vocabulary.json"
             text_path = temp_path / "wikipedia.txt"
             checkpoint_dir = temp_path / "output"
-            latest_checkpoint_path = checkpoint_dir / "latest_checkpoint.npz"
-            best_checkpoint_path = checkpoint_dir / "best_checkpoint.npz"
             vocabulary_path.write_text(json.dumps(vocabulary), encoding="utf-8")
             text_path.write_text("A! B 123 A\nB", encoding="utf-8")
 
@@ -273,6 +273,11 @@ class TestBPEHelpers(unittest.TestCase):
             self.assertEqual(training["best_validation_loss"], training["validation_losses"][0])
             self.assertTrue(np.all(np.isfinite(training["losses"])))
             self.assertTrue(np.all(np.isfinite(training["validation_losses"])))
+            self.assertIsInstance(training["parameters"]["embedding"], cp.ndarray)
+            run_dir = Path(training["run_dir"])
+            latest_checkpoint_path = run_dir / "latest_checkpoint.npz"
+            self.assertEqual(run_dir.parent, checkpoint_dir)
+            self.assertRegex(run_dir.name, r"^\d{8}_\d{6}_\d{6}$")
             log_lines = output.getvalue().splitlines()
             self.assertEqual(len(log_lines), 3)
             self.assertIn("Epoch 1/1", log_lines[0])
@@ -282,12 +287,16 @@ class TestBPEHelpers(unittest.TestCase):
             self.assertIn("learning_rate=", log_lines[0])
             self.assertIn("Inference: 'a' ->", log_lines[1])
             self.assertIn("Inference: 'b' ->", log_lines[2])
-            for checkpoint_path in (latest_checkpoint_path, best_checkpoint_path):
+            epoch_best_checkpoint_paths = list(run_dir.glob("best_checkpoint_epoch_*.npz"))
+            self.assertEqual(len(epoch_best_checkpoint_paths), 1)
+            self.assertIn("epoch_1", epoch_best_checkpoint_paths[0].name)
+            for checkpoint_path in (latest_checkpoint_path, epoch_best_checkpoint_paths[0]):
                 self.assertTrue(checkpoint_path.is_file())
                 with np.load(checkpoint_path) as saved_parameters:
                     self.assertIn("embedding", saved_parameters.files)
+            self.assertFalse(run_dir.joinpath("best_checkpoint.npz").exists())
 
-            log_paths = list(checkpoint_dir.glob("training_log_*.csv"))
+            log_paths = list(run_dir.glob("training_log_*.csv"))
             self.assertEqual(len(log_paths), 1)
             with log_paths[0].open("r", newline="", encoding="utf-8") as log_file:
                 rows = list(csv.DictReader(log_file))
@@ -299,7 +308,7 @@ class TestBPEHelpers(unittest.TestCase):
             self.assertIn("prediction_b", rows[0])
 
             with redirect_stdout(io.StringIO()):
-                train_model(
+                second_training = train_model(
                     text_file=text_path,
                     vocabulary_file=vocabulary_path,
                     max_tokens=8,
@@ -309,7 +318,10 @@ class TestBPEHelpers(unittest.TestCase):
                     checkpoint_dir=checkpoint_dir,
                     inference_phrases=(),
                 )
-            self.assertEqual(len(list(checkpoint_dir.glob("training_log_*.csv"))), 2)
+            self.assertNotEqual(training["run_dir"], second_training["run_dir"])
+            self.assertEqual(len(list(checkpoint_dir.iterdir())), 2)
+            for run_path in checkpoint_dir.iterdir():
+                self.assertEqual(len(list(run_path.glob("training_log_*.csv"))), 1)
 
     def test_save_and_load_checkpoint_round_trip(self):
         parameters = initialize_parameters(vocab_size=5, d_model=4, seed=3)
@@ -332,20 +344,29 @@ class TestBPEHelpers(unittest.TestCase):
         validation_losses = iter([0.9, 0.5, 0.7])
 
         def fake_train_step(token_ids, parameters, positions, learning_rate):
-            if learning_rate == 0:
-                return next(validation_losses)
             parameters["b2"][0] += 1
             return 5.0
+
+        def fake_evaluate_loss(token_ids, parameters, positions):
+            return next(validation_losses)
 
         with tempfile.TemporaryDirectory() as temp_dir:
             temp_path = Path(temp_dir)
             vocabulary_path = temp_path / "vocabulary.json"
             text_path = temp_path / "training.txt"
             checkpoint_dir = temp_path / "checkpoints"
+            input_checkpoint_path = temp_path / "starting_weights.npz"
             vocabulary_path.write_text(json.dumps(vocabulary), encoding="utf-8")
             text_path.write_text("A B A B", encoding="utf-8")
+            starting_parameters = initialize_parameters(vocab_size=5, d_model=4, seed=1)
+            starting_parameters["b2"][0] = 10.0
+            save_checkpoint(input_checkpoint_path, starting_parameters)
 
-            with patch("trainSchoolTransformer.train_step", side_effect=fake_train_step):
+            with patch(
+                "trainSchoolTransformer.train_step", side_effect=fake_train_step
+            ), patch(
+                "trainSchoolTransformer.evaluate_loss", side_effect=fake_evaluate_loss
+            ):
                 training = train_model(
                     text_file=text_path,
                     vocabulary_file=vocabulary_path,
@@ -355,20 +376,22 @@ class TestBPEHelpers(unittest.TestCase):
                     d_model=4,
                     seed=1,
                     checkpoint_dir=checkpoint_dir,
+                    input_checkpoint_file=input_checkpoint_path,
                     inference_phrases=(),
                 )
 
             initial_parameters = initialize_parameters(vocab_size=5, d_model=4, seed=1)
             best_parameters = load_checkpoint(
-                checkpoint_dir / "best_checkpoint.npz", initial_parameters
+                training["best_checkpoint_path"], initial_parameters
             )
             latest_parameters = load_checkpoint(
-                checkpoint_dir / "latest_checkpoint.npz", initial_parameters
+                Path(training["run_dir"]) / "latest_checkpoint.npz", initial_parameters
             )
 
             self.assertEqual(training["best_validation_loss"], 0.5)
-            self.assertEqual(float(best_parameters["b2"][0]), 2.0)
-            self.assertEqual(float(latest_parameters["b2"][0]), 3.0)
+            self.assertEqual(Path(training["best_checkpoint_path"]).name, "best_checkpoint_epoch_2.npz")
+            self.assertEqual(float(best_parameters["b2"][0]), 12.0)
+            self.assertEqual(float(latest_parameters["b2"][0]), 13.0)
 
     def test_load_checkpoint_rejects_missing_parameter_keys(self):
         parameters = initialize_parameters(vocab_size=5, d_model=4, seed=3)
@@ -404,6 +427,21 @@ class TestBPEHelpers(unittest.TestCase):
 
         self.assertTrue(np.isfinite(loss))
         self.assertFalse(np.array_equal(parameters["w_out"], original_w_out))
+
+    def test_evaluate_loss_matches_train_step_without_updating_parameters(self):
+        parameters = initialize_parameters(vocab_size=5, d_model=4, seed=3)
+        positions = build_sinusoidal_table(2, 4)
+        token_ids = [0, 1, 2]
+
+        evaluated_loss = evaluate_loss(token_ids, parameters, positions)
+        parameters_after_evaluation = {
+            key: value.copy() for key, value in parameters.items()
+        }
+        training_loss = train_step(token_ids, parameters, positions, learning_rate=0.0)
+
+        self.assertAlmostEqual(evaluated_loss, training_loss)
+        for key in parameters:
+            np.testing.assert_array_equal(parameters[key], parameters_after_evaluation[key])
 
     def test_train_step_reduces_loss_on_same_tiny_batch(self):
         parameters = initialize_parameters(vocab_size=5, d_model=4, seed=3)
