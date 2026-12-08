@@ -1,9 +1,7 @@
 import csv
 from datetime import datetime
-from email.mime import text
 from collections import Counter
 import hashlib
-import heapq
 import json
 import os
 from pathlib import Path
@@ -34,6 +32,11 @@ DEFAULT_INFERENCE_PHRASES = (
 NUM_ATTENTION_HEADS = 4
 NUM_TRANSFORMER_BLOCKS = 4
 TOKENIZATION_CACHE_VERSION = 1
+TOKENIZATION_CHECKPOINT_INTERVAL = 10_000_000
+WORD_TOKEN_CACHE_VERSION = 1
+ADAM_BETA1 = 0.9
+ADAM_BETA2 = 0.999
+ADAM_EPSILON = 1e-8
 
 '''
                          DECODER-ONLY TRANSFORMER
@@ -247,7 +250,12 @@ def load_vocabulary(vocabulary_file=r"E:\huggingface\wikipedia\vocabulary.json",
 	return payload
 
 
-def text_to_token_sequence(text, vocabulary=None, vocabulary_file=r"E:\huggingface\wikipedia\vocabulary.json"):
+def text_to_token_sequence(
+    text,
+    vocabulary=None,
+    vocabulary_file=r"E:\huggingface\wikipedia\vocabulary.json",
+    word_cache=None,
+):
 	"""Convert input text into a token-id sequence using the learned BPE merge rules."""
 	if vocabulary is None:
 		payload = load_vocabulary(vocabulary_file, return_payload=True)
@@ -278,21 +286,27 @@ def text_to_token_sequence(text, vocabulary=None, vocabulary_file=r"E:\huggingfa
 
 	sequence = []
 	for word in words:
-		symbols = list(word) + ["</w>"]
-		for pair in merges:
-			symbols = merge_pair_tokens(symbols, pair)
+		word_token_ids = word_cache.get(word) if word_cache is not None else None
+		if word_token_ids is None:
+			symbols = list(word) + ["</w>"]
+			for pair in merges:
+				symbols = merge_pair_tokens(symbols, pair)
 
-		for symbol in symbols:
-			if symbol not in vocabulary_tokens:
-				raise KeyError(f"Token {symbol!r} is not present in the vocabulary.")
-			sequence.append(vocabulary_tokens[symbol])
+			word_token_ids = []
+			for symbol in symbols:
+				if symbol not in vocabulary_tokens:
+					raise KeyError(f"Token {symbol!r} is not present in the vocabulary.")
+				word_token_ids.append(vocabulary_tokens[symbol])
+			if word_cache is not None:
+				word_cache[word] = word_token_ids
+		sequence.extend(word_token_ids)
 
 	return sequence
 
 
 def build_sinusoidal_table(max_seq_len, d_model):
     """Pure formula — no randomness, no training, computed once."""
-    pos_embedding_table = np.zeros((max_seq_len, d_model))
+    pos_embedding_table = np.zeros((max_seq_len, d_model), dtype=np.float32)
 
     for pos in range(max_seq_len):
         for i in range(0, d_model, 2):
@@ -522,8 +536,8 @@ def evaluate_loss(token_ids, parameters, pos_embedding_table):
     return float(error.item()) if forward["xp"] is cp else float(error)
 
 
-def train_step(token_ids, parameters, pos_embedding_table, learning_rate):
-    """Run one causal next-token training step and update parameters in place."""
+def _compute_gradients(token_ids, parameters, pos_embedding_table):
+    """Run a forward/backward pass and return the loss and parameter gradients."""
     forward = _forward_pass(token_ids, parameters, pos_embedding_table)
     xp = forward["xp"]
     d_model = parameters["embedding"].shape[1]
@@ -604,10 +618,56 @@ def train_step(token_ids, parameters, pos_embedding_table, learning_rate):
 
     xp.add.at(gradients["embedding"], input_ids, d_x)
 
-    for name, gradient in gradients.items():
-        parameters[name] -= learning_rate * gradient
+    return float(error.item()) if xp is cp else float(error), gradients
 
-    return float(error.item()) if xp is cp else float(error)
+
+def initialize_adam_state(parameters):
+    """Create fresh Adam moments for one training run."""
+    xp = cp.get_array_module(parameters["embedding"])
+    return {
+        "step": 0,
+        "first_moment": {
+            name: xp.zeros_like(value) for name, value in parameters.items()
+        },
+        "second_moment": {
+            name: xp.zeros_like(value) for name, value in parameters.items()
+        },
+    }
+
+
+def train_step(
+    token_ids,
+    parameters,
+    pos_embedding_table,
+    learning_rate,
+    optimizer_state=None,
+):
+    """Run one training step and update parameters with Adam."""
+    loss, gradients = _compute_gradients(token_ids, parameters, pos_embedding_table)
+    if optimizer_state is None:
+        optimizer_state = initialize_adam_state(parameters)
+
+    optimizer_state["step"] += 1
+    step = optimizer_state["step"]
+    first_moment = optimizer_state["first_moment"]
+    second_moment = optimizer_state["second_moment"]
+    xp = cp.get_array_module(parameters["embedding"])
+
+    for name, gradient in gradients.items():
+        first_moment[name] *= ADAM_BETA1
+        first_moment[name] += (1.0 - ADAM_BETA1) * gradient
+        second_moment[name] *= ADAM_BETA2
+        second_moment[name] += (1.0 - ADAM_BETA2) * gradient * gradient
+
+        corrected_first_moment = first_moment[name] / (1.0 - ADAM_BETA1 ** step)
+        corrected_second_moment = second_moment[name] / (1.0 - ADAM_BETA2 ** step)
+        parameters[name] -= (
+            learning_rate
+            * corrected_first_moment
+            / (xp.sqrt(corrected_second_moment) + ADAM_EPSILON)
+        )
+
+    return loss
 
 
 def _predict_next_token_id(token_ids, parameters, pos_embedding_table):
@@ -657,17 +717,8 @@ def generate_continuation(text, vocabulary, parameters, sequence_length=32, max_
     return decode_token_sequence(generated_token_ids, vocabulary)
 
 
-def _iter_training_text(text_file=None, max_articles=100):
-    """Yield TXT lines or streamed Wikipedia articles for BPE tokenization."""
-    if text_file is not None:
-        path = Path(text_file)
-        if not path.is_file():
-            raise FileNotFoundError(f"Training text file not found: {path}")
-        with path.open("r", encoding="utf-8") as text_stream:
-            for line in text_stream:
-                yield _ascii_only(line)
-        return
-
+def _iter_training_text():
+    """Yield streamed Wikipedia articles for BPE tokenization."""
     from datasets import load_dataset
 
     output_path = Path(r"E:\huggingface\wikipedia")
@@ -679,9 +730,7 @@ def _iter_training_text(text_file=None, max_articles=100):
         streaming=True,
         cache_dir=str(output_path),
     )
-    for article_index, article in enumerate(dataset):
-        if article_index >= max_articles:
-            break
+    for article in dataset:
         text = _ascii_only(article.get("text", "") or "")
         if text:
             yield text
@@ -716,29 +765,72 @@ def _get_git_metadata():
     return revision, bool(status.strip())
 
 
+def _load_word_cache(cache_path, vocabulary_sha256, vocabulary_tokens):
+    if not cache_path.is_file():
+        return {}
+    with cache_path.open("r", encoding="utf-8") as cache_file:
+        cache = json.load(cache_file)
+    if not isinstance(cache, dict):
+        raise ValueError(f"Invalid word cache contents: {cache_path}")
+    if (
+        cache.get("version") != WORD_TOKEN_CACHE_VERSION
+        or cache.get("vocabulary_sha256") != vocabulary_sha256
+    ):
+        raise ValueError(f"Word cache metadata does not match: {cache_path}")
+
+    words = cache.get("words")
+    if not isinstance(words, dict):
+        raise ValueError(f"Invalid word cache contents: {cache_path}")
+    valid_token_ids = set(vocabulary_tokens.values())
+    for word, token_ids in words.items():
+        if (
+            not isinstance(word, str)
+            or not isinstance(token_ids, list)
+            or any(type(token_id) is not int or token_id not in valid_token_ids for token_id in token_ids)
+        ):
+            raise ValueError(f"Invalid word entry in cache: {cache_path}")
+    return words
+
+
+def _save_word_cache(cache_path, vocabulary_sha256, words):
+    temporary_path = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=cache_path.parent,
+            suffix=".json",
+            delete=False,
+        ) as temp_file:
+            temporary_path = Path(temp_file.name)
+            json.dump(
+                {
+                    "version": WORD_TOKEN_CACHE_VERSION,
+                    "vocabulary_sha256": vocabulary_sha256,
+                    "words": words,
+                },
+                temp_file,
+                separators=(",", ":"),
+            )
+        os.replace(temporary_path, cache_path)
+    finally:
+        if temporary_path is not None and temporary_path.exists():
+            temporary_path.unlink()
+
+
 def _load_or_create_token_cache(
-    text_file,
     vocabulary_file,
     vocabulary,
     max_tokens,
-    max_articles,
     cache_dir,
 ):
-    if text_file is None:
-        source = {"type": "wikimedia", "dataset": "wikimedia/wikipedia:20231101.en:train"}
-    else:
-        text_path = Path(text_file).resolve()
-        source = {
-            "type": "file",
-            "path": str(text_path),
-            "sha256": _sha256_file(text_path),
-        }
+    vocabulary_sha256 = _sha256_file(vocabulary_file)
     cache_metadata = {
         "version": TOKENIZATION_CACHE_VERSION,
-        "source": source,
-        "vocabulary_sha256": _sha256_file(vocabulary_file),
+        "source": {"type": "wikimedia", "dataset": "wikimedia/wikipedia:20231101.en:train"},
+        "vocabulary_sha256": vocabulary_sha256,
         "max_tokens": max_tokens,
-        "max_articles": max_articles,
+        "max_articles": 100_000,  # Preserve the previous token-cache key; no article limit is applied.
     }
     cache_key = hashlib.sha256(
         json.dumps(cache_metadata, sort_keys=True).encode("utf-8")
@@ -746,22 +838,50 @@ def _load_or_create_token_cache(
     cache_dir = Path(cache_dir)
     cache_dir.mkdir(parents=True, exist_ok=True)
     cache_path = cache_dir / f"token_ids_{cache_key}.npz"
+    word_cache_path = (
+        cache_dir
+        / f"word_ids_{vocabulary_sha256}_v{WORD_TOKEN_CACHE_VERSION}.json"
+    )
 
     if cache_path.is_file():
+        print(f"Token cache found: {cache_path}")
         with np.load(cache_path, allow_pickle=False) as cache:
             if cache["cache_key"].item() != cache_key:
                 raise ValueError(f"Token cache key mismatch: {cache_path}")
             token_ids = cache["token_ids"]
             if token_ids.ndim != 1 or token_ids.dtype.kind not in "iu":
                 raise ValueError(f"Invalid token IDs in cache: {cache_path}")
-        return token_ids.tolist(), cache_path
+        return (
+            token_ids.tolist(),
+            cache_path,
+            word_cache_path if word_cache_path.is_file() else None,
+        )
 
+    print(f"Token cache not found: {cache_path}; tokenizing Wikipedia.")
+    word_cache_exists = word_cache_path.is_file()
+    word_cache = _load_word_cache(
+        word_cache_path, vocabulary_sha256, vocabulary.get("tokens", {})
+    )
+    if word_cache_exists:
+        print(f"Word cache found: {len(word_cache):,} unique words")
+    else:
+        print(f"Word cache not found: {word_cache_path}; starting empty.")
     token_ids = []
-    for text in _iter_training_text(text_file=text_file, max_articles=max_articles):
-        token_ids.extend(text_to_token_sequence(text, vocabulary))
+    next_cache_checkpoint = TOKENIZATION_CHECKPOINT_INTERVAL
+    for text in _iter_training_text():
+        token_ids.extend(
+            text_to_token_sequence(text, vocabulary, word_cache=word_cache)
+        )
         if len(token_ids) >= max_tokens:
             token_ids = token_ids[:max_tokens]
             break
+        if len(token_ids) >= next_cache_checkpoint:
+            _save_word_cache(word_cache_path, vocabulary_sha256, word_cache)
+            print(f"{len(token_ids):,} tokens | {len(word_cache):,} unique words")
+            next_cache_checkpoint = (
+                len(token_ids) // TOKENIZATION_CHECKPOINT_INTERVAL + 1
+            ) * TOKENIZATION_CHECKPOINT_INTERVAL
+    _save_word_cache(word_cache_path, vocabulary_sha256, word_cache)
 
     with tempfile.NamedTemporaryFile(dir=cache_dir, suffix=".npz", delete=False) as temp_file:
         temporary_path = Path(temp_file.name)
@@ -776,18 +896,16 @@ def _load_or_create_token_cache(
     finally:
         if temporary_path.exists():
             temporary_path.unlink()
-    return token_ids, cache_path
+    return token_ids, cache_path, word_cache_path
 
 
 def train_model(
-    text_file=None,
     vocabulary_file=r"E:\huggingface\wikipedia\vocabulary.json",
     max_tokens=50_000_000,
     sequence_length=32,
     epochs=1,
     learning_rate=0.001,
     d_model=128,
-    max_articles=100_000,
     seed=42,
     checkpoint_dir=None,
     input_checkpoint_file=None,
@@ -803,8 +921,6 @@ def train_model(
         raise ValueError("epochs must be at least 1.")
     if learning_rate <= 0:
         raise ValueError("learning_rate must be positive.")
-    if max_articles < 1:
-        raise ValueError("max_articles must be at least 1.")
     if not 0 <= validation_fraction < 1:
         raise ValueError("validation_fraction must be at least 0 and less than 1.")
 
@@ -825,6 +941,7 @@ def train_model(
     best_checkpoint_path = None
     training_log_path = None
     token_cache_path = None
+    word_cache_path = None
     training_log_fieldnames = [
         "epoch",
         "steps",
@@ -842,7 +959,6 @@ def train_model(
         latest_checkpoint_path = output_dir / "latest_checkpoint.npz"
         training_log_path = output_dir / f"training_log_{timestamp}.csv"
         configuration = {
-            "text_file": str(Path(text_file).resolve()) if text_file is not None else None,
             "vocabulary_file": str(Path(vocabulary_file).resolve()),
             "max_tokens": max_tokens,
             "sequence_length": sequence_length,
@@ -851,7 +967,11 @@ def train_model(
             "d_model": d_model,
             "num_transformer_blocks": NUM_TRANSFORMER_BLOCKS,
             "num_attention_heads": NUM_ATTENTION_HEADS,
-            "max_articles": max_articles,
+            "tokenization_checkpoint_interval": TOKENIZATION_CHECKPOINT_INTERVAL,
+            "optimizer": "Adam",
+            "adam_beta1": ADAM_BETA1,
+            "adam_beta2": ADAM_BETA2,
+            "adam_epsilon": ADAM_EPSILON,
             "seed": seed,
             "validation_fraction": validation_fraction,
             "input_checkpoint_file": (
@@ -862,6 +982,7 @@ def train_model(
             "checkpoint_dir": str(output_root.resolve()),
             "inference_phrases": list(inference_phrases),
             "token_cache_dir": str(token_cache_dir.resolve()),
+            "word_cache_dir": str(token_cache_dir.resolve()),
         }
         git_hash, git_dirty = _get_git_metadata()
         metadata = {
@@ -885,13 +1006,12 @@ def train_model(
     if input_checkpoint_file is not None:
         parameters = load_checkpoint(input_checkpoint_file, parameters)
     parameters = {name: cp.asarray(value) for name, value in parameters.items()}
+    optimizer_state = initialize_adam_state(parameters)
 
-    token_ids, token_cache_path = _load_or_create_token_cache(
-        text_file=text_file,
+    token_ids, token_cache_path, word_cache_path = _load_or_create_token_cache(
         vocabulary_file=vocabulary_file,
         vocabulary=vocabulary,
         max_tokens=max_tokens,
-        max_articles=max_articles,
         cache_dir=token_cache_dir,
     )
     if len(token_ids) < 2:
@@ -913,16 +1033,43 @@ def train_model(
     losses = []
     validation_losses = []
     best_validation_loss = None
+    batch_starts = range(0, len(training_token_ids) - 1, sequence_length)
+    steps_per_epoch = len(batch_starts)
+    total_steps = steps_per_epoch * epochs
+    progress_width = 20
     for epoch in range(epochs):
+        print(f"Starting epoch {epoch + 1}/{epochs}")
         epoch_losses = []
-        for start in range(0, len(training_token_ids) - 1, sequence_length):
+        for step_index, start in enumerate(batch_starts, start=1):
             batch_token_ids = training_token_ids[start:start + sequence_length + 1]
             if len(batch_token_ids) >= 2:
                 loss = train_step(
-                    batch_token_ids, parameters, pos_embedding_table, learning_rate
+                    batch_token_ids,
+                    parameters,
+                    pos_embedding_table,
+                    learning_rate,
+                    optimizer_state=optimizer_state,
                 )
                 losses.append(loss)
                 epoch_losses.append(loss)
+            global_step = epoch * steps_per_epoch + step_index
+            progress = global_step / total_steps
+            completed_width = int(progress_width * progress)
+            if completed_width == progress_width:
+                progress_bar = "=" * progress_width
+            else:
+                progress_bar = (
+                    "=" * completed_width
+                    + ">"
+                    + "." * (progress_width - completed_width - 1)
+                )
+            print(
+                f"\rTraining [{progress_bar}] {progress:6.1%} | "
+                f"Epoch {epoch + 1}/{epochs} | Batch {step_index}/{steps_per_epoch}",
+                end="",
+                flush=True,
+            )
+        print()
 
         log_line = (
             f"Epoch {epoch + 1}/{epochs} | steps={len(epoch_losses)} | "
@@ -970,9 +1117,8 @@ def train_model(
                 writer = csv.DictWriter(log_file, fieldnames=training_log_fieldnames)
                 writer.writerow(epoch_record)
                 log_file.flush()
-
-    if output_dir is not None:
-        save_checkpoint(latest_checkpoint_path, parameters)
+        if latest_checkpoint_path is not None:
+            save_checkpoint(latest_checkpoint_path, parameters)
 
     return {
         "parameters": parameters,
@@ -986,6 +1132,7 @@ def train_model(
         "latest_checkpoint_path": str(latest_checkpoint_path) if latest_checkpoint_path is not None else None,
         "training_log_path": str(training_log_path) if training_log_path is not None else None,
         "token_cache_path": str(token_cache_path),
+        "word_cache_path": str(word_cache_path) if word_cache_path is not None else None,
         "run_dir": str(output_dir) if output_dir is not None else None,
         "steps": len(losses),
     }
@@ -995,7 +1142,6 @@ if __name__ == "__main__":
     import argparse
 
     parser = argparse.ArgumentParser(description="Train the small Wikipedia Transformer.")
-    parser.add_argument("--text-file", help="UTF-8 Wikipedia TXT file; defaults to streamed Wikipedia.")
     parser.add_argument("--vocabulary-file", default=r"E:\huggingface\wikipedia\vocabulary.json")
     parser.add_argument("--max-tokens", type=int, default=50_000_000)
     parser.add_argument("--sequence-length", type=int, default=512)
@@ -1013,7 +1159,6 @@ if __name__ == "__main__":
     args = parser.parse_args()
 
     training = train_model(
-        text_file=args.text_file,
         vocabulary_file=args.vocabulary_file,
         max_tokens=args.max_tokens,
         sequence_length=args.sequence_length,

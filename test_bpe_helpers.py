@@ -1,4 +1,5 @@
 import csv
+import hashlib
 import json
 import io
 import tempfile
@@ -11,9 +12,13 @@ import numpy as np
 import cupy as cp
 
 from trainSchoolTransformer import (
+    _compute_gradients,
+    initialize_adam_state,
     _load_or_create_token_cache,
     _get_git_metadata,
+    _iter_training_text,
     _predict_next_token_id,
+    TOKENIZATION_CACHE_VERSION,
     build_sinusoidal_table,
     evaluate_loss,
     initialize_parameters,
@@ -158,6 +163,7 @@ class TestBPEHelpers(unittest.TestCase):
         table = build_sinusoidal_table(4, 4)
 
         self.assertEqual(table.shape, (4, 4))
+        self.assertEqual(table.dtype, np.float32)
         self.assertTrue(np.all(np.isfinite(table)))
         np.testing.assert_allclose(table[0], np.array([0.0, 1.0, 0.0, 1.0]))
 
@@ -261,7 +267,7 @@ class TestBPEHelpers(unittest.TestCase):
         self.assertTrue(np.all(np.isfinite(gradient_w2)))
         self.assertTrue(np.all(np.isfinite(gradient_w1)))
 
-    def test_train_model_filters_txt_with_bpe_and_saves_checkpoint(self):
+    def test_train_model_tokenizes_wikipedia_stream_and_saves_checkpoint(self):
         vocabulary = {
             "tokens": {"a": 0, "b": 1, "</w>": 2, "a</w>": 3, "b</w>": 4},
             "merges": [["a", "</w>"], ["b", "</w>"]],
@@ -270,15 +276,15 @@ class TestBPEHelpers(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp_dir:
             temp_path = Path(temp_dir)
             vocabulary_path = temp_path / "vocabulary.json"
-            text_path = temp_path / "wikipedia.txt"
             checkpoint_dir = temp_path / "output"
             vocabulary_path.write_text(json.dumps(vocabulary), encoding="utf-8")
-            text_path.write_text("A! B 123 A\nB", encoding="utf-8")
 
             output = io.StringIO()
-            with redirect_stdout(output):
+            with patch(
+                "trainSchoolTransformer._iter_training_text",
+                return_value=iter(["A! B 123 A\nB"]),
+            ), redirect_stdout(output):
                 training = train_model(
-                    text_file=text_path,
                     vocabulary_file=vocabulary_path,
                     max_tokens=8,
                     sequence_length=2,
@@ -302,15 +308,28 @@ class TestBPEHelpers(unittest.TestCase):
             latest_checkpoint_path = run_dir / "latest_checkpoint.npz"
             self.assertEqual(run_dir.parent, checkpoint_dir)
             self.assertRegex(run_dir.name, r"^\d{8}_\d{6}_\d{6}$")
-            log_lines = output.getvalue().splitlines()
-            self.assertEqual(len(log_lines), 3)
-            self.assertIn("Epoch 1/1", log_lines[0])
-            self.assertIn("steps=1", log_lines[0])
-            self.assertIn("train_loss=", log_lines[0])
-            self.assertIn("validation_loss=", log_lines[0])
-            self.assertIn("learning_rate=", log_lines[0])
-            self.assertIn("Inference: 'a' ->", log_lines[1])
-            self.assertIn("Inference: 'b' ->", log_lines[2])
+            output_lines = output.getvalue().splitlines()
+            self.assertTrue(any("Token cache not found" in line for line in output_lines))
+            self.assertTrue(any("Word cache not found" in line for line in output_lines))
+            self.assertIn(
+                "Training [====================] 100.0% | Epoch 1/1 | Batch 1/1",
+                output.getvalue(),
+            )
+            log_lines = [
+                line for line in output_lines
+                if line.startswith("Starting epoch ")
+                or line.startswith("Epoch ")
+                or line.startswith("Inference: ")
+            ]
+            self.assertEqual(len(log_lines), 4)
+            self.assertEqual(log_lines[0], "Starting epoch 1/1")
+            self.assertIn("Epoch 1/1", log_lines[1])
+            self.assertIn("steps=1", log_lines[1])
+            self.assertIn("train_loss=", log_lines[1])
+            self.assertIn("validation_loss=", log_lines[1])
+            self.assertIn("learning_rate=", log_lines[1])
+            self.assertIn("Inference: 'a' ->", log_lines[2])
+            self.assertIn("Inference: 'b' ->", log_lines[3])
             epoch_best_checkpoint_paths = list(run_dir.glob("best_checkpoint_epoch_*.npz"))
             self.assertEqual(len(epoch_best_checkpoint_paths), 1)
             self.assertIn("epoch_1", epoch_best_checkpoint_paths[0].name)
@@ -333,6 +352,13 @@ class TestBPEHelpers(unittest.TestCase):
             self.assertEqual(metadata["configuration"]["max_tokens"], 8)
             self.assertEqual(metadata["configuration"]["num_transformer_blocks"], 4)
             self.assertEqual(metadata["configuration"]["num_attention_heads"], 4)
+            self.assertEqual(
+                metadata["configuration"]["tokenization_checkpoint_interval"],
+                10_000_000,
+            )
+            self.assertEqual(metadata["configuration"]["optimizer"], "Adam")
+            self.assertEqual(metadata["configuration"]["adam_beta1"], 0.9)
+            self.assertEqual(metadata["configuration"]["adam_beta2"], 0.999)
             self.assertEqual(len(rows), 1)
             self.assertEqual(rows[0]["epoch"], "1")
             self.assertIn("train_loss", rows[0])
@@ -341,10 +367,10 @@ class TestBPEHelpers(unittest.TestCase):
             self.assertIn("prediction_b", rows[0])
             self.assertEqual(training["training_log_path"], str(log_paths[0]))
             self.assertTrue(Path(training["token_cache_path"]).is_file())
+            self.assertTrue(Path(training["word_cache_path"]).is_file())
 
             with redirect_stdout(io.StringIO()):
                 second_training = train_model(
-                    text_file=text_path,
                     vocabulary_file=vocabulary_path,
                     max_tokens=8,
                     sequence_length=2,
@@ -355,6 +381,7 @@ class TestBPEHelpers(unittest.TestCase):
                 )
             self.assertNotEqual(training["run_dir"], second_training["run_dir"])
             self.assertEqual(training["token_cache_path"], second_training["token_cache_path"])
+            self.assertEqual(training["word_cache_path"], second_training["word_cache_path"])
             run_paths = [
                 path for path in checkpoint_dir.iterdir()
                 if path.is_dir() and path.name != "tokenization_cache"
@@ -363,7 +390,7 @@ class TestBPEHelpers(unittest.TestCase):
             for run_path in run_paths:
                 self.assertEqual(len(list(run_path.glob("training_log_*.csv"))), 1)
 
-    def test_tokenization_cache_reuses_tokens_and_invalidates_changed_input(self):
+    def test_tokenization_cache_reuses_tokens_and_word_cache(self):
         vocabulary = {
             "tokens": {"a": 0, "b": 1, "</w>": 2, "a</w>": 3, "b</w>": 4},
             "merges": [["a", "</w>"], ["b", "</w>"]],
@@ -372,31 +399,124 @@ class TestBPEHelpers(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp_dir:
             temp_path = Path(temp_dir)
             vocabulary_path = temp_path / "vocabulary.json"
-            text_path = temp_path / "training.txt"
             cache_dir = temp_path / "tokenization_cache"
             vocabulary_path.write_text(json.dumps(vocabulary), encoding="utf-8")
-            text_path.write_text("A B", encoding="utf-8")
 
-            first_tokens, first_cache_path = _load_or_create_token_cache(
-                text_path, vocabulary_path, vocabulary, 8, 10, cache_dir
+            first_output = io.StringIO()
+            with patch(
+                "trainSchoolTransformer._iter_training_text",
+                return_value=iter(["A B"]),
+            ), redirect_stdout(first_output):
+                first_tokens, first_cache_path, first_word_cache_path = (
+                    _load_or_create_token_cache(
+                        vocabulary_path, vocabulary, 8, cache_dir
+                    )
+                )
+            self.assertIn("Token cache not found", first_output.getvalue())
+            self.assertIn("Word cache not found", first_output.getvalue())
+            expected_metadata = {
+                "version": TOKENIZATION_CACHE_VERSION,
+                "source": {
+                    "type": "wikimedia",
+                    "dataset": "wikimedia/wikipedia:20231101.en:train",
+                },
+                "vocabulary_sha256": hashlib.sha256(
+                    vocabulary_path.read_bytes()
+                ).hexdigest(),
+                "max_tokens": 8,
+                "max_articles": 100_000,
+            }
+            expected_cache_key = hashlib.sha256(
+                json.dumps(expected_metadata, sort_keys=True).encode("utf-8")
+            ).hexdigest()
+            self.assertEqual(
+                first_cache_path.name, f"token_ids_{expected_cache_key}.npz"
             )
+            self.assertTrue(first_word_cache_path.is_file())
+            cache_hit_output = io.StringIO()
             with patch(
                 "trainSchoolTransformer._iter_training_text",
                 side_effect=AssertionError("cache should avoid tokenizing again"),
-            ):
-                cached_tokens, cached_path = _load_or_create_token_cache(
-                    text_path, vocabulary_path, vocabulary, 8, 10, cache_dir
+            ), redirect_stdout(cache_hit_output):
+                cached_tokens, cached_path, cached_word_cache_path = _load_or_create_token_cache(
+                    vocabulary_path, vocabulary, 8, cache_dir
                 )
+            self.assertIn("Token cache found", cache_hit_output.getvalue())
 
             self.assertEqual(first_tokens, cached_tokens)
             self.assertEqual(first_cache_path, cached_path)
+            self.assertEqual(first_word_cache_path, cached_word_cache_path)
 
-            text_path.write_text("B A", encoding="utf-8")
-            changed_tokens, changed_cache_path = _load_or_create_token_cache(
-                text_path, vocabulary_path, vocabulary, 8, 10, cache_dir
-            )
+            with patch(
+                "trainSchoolTransformer._iter_training_text",
+                return_value=iter(["B A"]),
+            ), patch(
+                "trainSchoolTransformer.merge_pair_tokens",
+                side_effect=AssertionError("word cache should avoid BPE merges"),
+            ):
+                changed_tokens, changed_cache_path, changed_word_cache_path = (
+                    _load_or_create_token_cache(
+                        vocabulary_path, vocabulary, 1, cache_dir
+                    )
+                )
             self.assertNotEqual(first_cache_path, changed_cache_path)
-            self.assertNotEqual(first_tokens, changed_tokens)
+            self.assertEqual(changed_tokens, [first_tokens[1]])
+            self.assertEqual(first_word_cache_path, changed_word_cache_path)
+
+    def test_word_cache_is_saved_by_token_count_during_tokenization(self):
+        vocabulary = {
+            "tokens": {"a": 0, "</w>": 1, "a</w>": 2},
+            "merges": [["a", "</w>"]],
+        }
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            temp_path = Path(temp_dir)
+            vocabulary_path = temp_path / "vocabulary.json"
+            cache_dir = temp_path / "tokenization_cache"
+            vocabulary_path.write_text(json.dumps(vocabulary), encoding="utf-8")
+
+            def text_then_fail():
+                for _ in range(2):
+                    yield "A"
+                raise RuntimeError("simulated tokenization interruption")
+
+            output = io.StringIO()
+            with patch(
+                "trainSchoolTransformer._iter_training_text",
+                return_value=text_then_fail(),
+            ), patch(
+                "trainSchoolTransformer.TOKENIZATION_CHECKPOINT_INTERVAL", 2
+            ), redirect_stdout(output), self.assertRaisesRegex(
+                RuntimeError, "simulated tokenization interruption"
+            ):
+                _load_or_create_token_cache(
+                    vocabulary_path, vocabulary, 10000, cache_dir
+                )
+
+            self.assertIn("Token cache not found", output.getvalue())
+            self.assertIn("Word cache not found", output.getvalue())
+            self.assertIn("2 tokens | 1 unique words", output.getvalue())
+            word_cache_paths = list(cache_dir.glob("word_ids_*.json"))
+            self.assertEqual(len(word_cache_paths), 1)
+            with word_cache_paths[0].open("r", encoding="utf-8") as cache_file:
+                word_cache = json.load(cache_file)
+            self.assertEqual(word_cache["words"], {"a": [2]})
+            self.assertEqual(list(cache_dir.glob("token_ids_*.npz")), [])
+
+    def test_training_text_iterator_has_no_article_limit(self):
+        import sys
+        from types import ModuleType
+
+        dataset_module = ModuleType("datasets")
+        dataset_module.load_dataset = Mock(
+            return_value=({"text": "article"} for _ in range(101))
+        )
+        with patch.dict(sys.modules, {"datasets": dataset_module}), patch(
+            "trainSchoolTransformer.Path.mkdir"
+        ):
+            articles = list(_iter_training_text())
+
+        self.assertEqual(len(articles), 101)
 
     def test_tokenization_cache_invalidates_for_vocabulary_and_token_limit(self):
         vocabulary = {
@@ -407,33 +527,41 @@ class TestBPEHelpers(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp_dir:
             temp_path = Path(temp_dir)
             vocabulary_path = temp_path / "vocabulary.json"
-            text_path = temp_path / "training.txt"
             cache_dir = temp_path / "tokenization_cache"
             vocabulary_path.write_text(json.dumps(vocabulary), encoding="utf-8")
-            text_path.write_text("A B", encoding="utf-8")
 
-            full_tokens, full_cache_path = _load_or_create_token_cache(
-                text_path, vocabulary_path, vocabulary, 8, 10, cache_dir
-            )
-            limited_tokens, limited_cache_path = _load_or_create_token_cache(
-                text_path, vocabulary_path, vocabulary, 1, 10, cache_dir
-            )
-            self.assertNotEqual(full_cache_path, limited_cache_path)
-            self.assertEqual(len(limited_tokens), 1)
+            with patch(
+                "trainSchoolTransformer._iter_training_text",
+                side_effect=lambda: iter(["A B"]),
+            ):
+                full_tokens, full_cache_path, full_word_cache_path = (
+                    _load_or_create_token_cache(
+                        vocabulary_path, vocabulary, 8, cache_dir
+                    )
+                )
+                limited_tokens, limited_cache_path, limited_word_cache_path = (
+                    _load_or_create_token_cache(
+                        vocabulary_path, vocabulary, 1, cache_dir
+                    )
+                )
+                self.assertNotEqual(full_cache_path, limited_cache_path)
+                self.assertEqual(len(limited_tokens), 1)
+                self.assertEqual(full_word_cache_path, limited_word_cache_path)
 
-            changed_vocabulary = {**vocabulary, "merges": []}
-            vocabulary_path.write_text(
-                json.dumps(changed_vocabulary), encoding="utf-8"
-            )
-            changed_tokens, changed_cache_path = _load_or_create_token_cache(
-                text_path,
-                vocabulary_path,
-                changed_vocabulary,
-                8,
-                10,
-                cache_dir,
-            )
+                changed_vocabulary = {**vocabulary, "merges": []}
+                vocabulary_path.write_text(
+                    json.dumps(changed_vocabulary), encoding="utf-8"
+                )
+                changed_tokens, changed_cache_path, changed_word_cache_path = (
+                    _load_or_create_token_cache(
+                        vocabulary_path,
+                        changed_vocabulary,
+                        8,
+                        cache_dir,
+                    )
+                )
             self.assertNotEqual(full_cache_path, changed_cache_path)
+            self.assertNotEqual(full_word_cache_path, changed_word_cache_path)
             self.assertNotEqual(full_tokens, changed_tokens)
 
     def test_save_and_load_checkpoint_round_trip(self):
@@ -456,8 +584,12 @@ class TestBPEHelpers(unittest.TestCase):
         }
         validation_losses = iter([0.9, 0.5, 0.7])
         validation_call_count = [0]
+        optimizer_states = []
 
-        def fake_train_step(token_ids, parameters, positions, learning_rate):
+        def fake_train_step(
+            token_ids, parameters, positions, learning_rate, optimizer_state=None
+        ):
+            optimizer_states.append(optimizer_state)
             parameters["block_0_b2"][0] += 1
             return 5.0
 
@@ -470,16 +602,22 @@ class TestBPEHelpers(unittest.TestCase):
                     self.assertTrue(log_file.readline().startswith("# "))
                     rows = list(csv.DictReader(log_file))
                 self.assertEqual([row["epoch"] for row in rows], ["1"])
+                latest_checkpoint_paths = list(
+                    checkpoint_dir.glob("*/latest_checkpoint.npz")
+                )
+                self.assertEqual(len(latest_checkpoint_paths), 1)
+                with np.load(latest_checkpoint_paths[0]) as latest_checkpoint:
+                    self.assertEqual(
+                        float(latest_checkpoint["block_0_b2"][0]), 11.0
+                    )
             return next(validation_losses)
 
         with tempfile.TemporaryDirectory() as temp_dir:
             temp_path = Path(temp_dir)
             vocabulary_path = temp_path / "vocabulary.json"
-            text_path = temp_path / "training.txt"
             checkpoint_dir = temp_path / "checkpoints"
             input_checkpoint_path = temp_path / "starting_weights.npz"
             vocabulary_path.write_text(json.dumps(vocabulary), encoding="utf-8")
-            text_path.write_text("A B A B", encoding="utf-8")
             starting_parameters = initialize_parameters(vocab_size=5, d_model=4, seed=1)
             starting_parameters["block_0_b2"][0] = 10.0
             save_checkpoint(input_checkpoint_path, starting_parameters)
@@ -488,9 +626,11 @@ class TestBPEHelpers(unittest.TestCase):
                 "trainSchoolTransformer.train_step", side_effect=fake_train_step
             ), patch(
                 "trainSchoolTransformer.evaluate_loss", side_effect=fake_evaluate_loss
+            ), patch(
+                "trainSchoolTransformer._iter_training_text",
+                return_value=iter(["A B A B"]),
             ):
                 training = train_model(
-                    text_file=text_path,
                     vocabulary_file=vocabulary_path,
                     max_tokens=8,
                     sequence_length=2,
@@ -514,6 +654,8 @@ class TestBPEHelpers(unittest.TestCase):
             self.assertEqual(Path(training["best_checkpoint_path"]).name, "best_checkpoint_epoch_2.npz")
             self.assertEqual(float(best_parameters["block_0_b2"][0]), 12.0)
             self.assertEqual(float(latest_parameters["block_0_b2"][0]), 13.0)
+            self.assertEqual(len(optimizer_states), 3)
+            self.assertTrue(all(state is optimizer_states[0] for state in optimizer_states))
             with Path(training["training_log_path"]).open(
                 "r", newline="", encoding="utf-8"
             ) as log_file:
@@ -556,6 +698,53 @@ class TestBPEHelpers(unittest.TestCase):
         self.assertTrue(np.isfinite(loss))
         self.assertFalse(np.array_equal(parameters["w_out"], original_w_out))
 
+    def test_adam_state_tracks_steps_and_updates_moments(self):
+        parameters = initialize_parameters(vocab_size=5, d_model=4, seed=3)
+        positions = build_sinusoidal_table(2, 4)
+        original_w_out = parameters["w_out"].copy()
+        _, gradients = _compute_gradients([0, 1, 2], parameters, positions)
+        optimizer_state = initialize_adam_state(parameters)
+
+        self.assertEqual(optimizer_state["step"], 0)
+        for moments in (
+            optimizer_state["first_moment"],
+            optimizer_state["second_moment"],
+        ):
+            self.assertTrue(all(np.all(value == 0) for value in moments.values()))
+
+        train_step(
+            [0, 1, 2], parameters, positions, 0.001, optimizer_state=optimizer_state
+        )
+        self.assertEqual(optimizer_state["step"], 1)
+        expected_w_out = original_w_out - (
+            0.001 * gradients["w_out"]
+            / (np.sqrt(gradients["w_out"] ** 2) + 1e-8)
+        )
+        np.testing.assert_allclose(parameters["w_out"], expected_w_out, rtol=1e-5, atol=1e-7)
+        self.assertGreater(
+            np.linalg.norm(optimizer_state["first_moment"]["w_out"]), 0
+        )
+        self.assertGreater(
+            np.linalg.norm(optimizer_state["second_moment"]["w_out"]), 0
+        )
+
+        train_step(
+            [0, 1, 2], parameters, positions, 0.001, optimizer_state=optimizer_state
+        )
+        self.assertEqual(optimizer_state["step"], 2)
+
+    def test_new_adam_state_starts_with_zero_moments(self):
+        parameters = initialize_parameters(vocab_size=5, d_model=4, seed=3)
+        first_state = initialize_adam_state(parameters)
+        first_state["first_moment"]["w_out"].fill(1)
+        first_state["step"] = 4
+
+        new_run_state = initialize_adam_state(parameters)
+
+        self.assertEqual(new_run_state["step"], 0)
+        self.assertTrue(np.all(new_run_state["first_moment"]["w_out"] == 0))
+        self.assertTrue(np.all(new_run_state["second_moment"]["w_out"] == 0))
+
     def test_evaluate_loss_matches_train_step_without_updating_parameters(self):
         parameters = initialize_parameters(vocab_size=5, d_model=4, seed=3)
         positions = build_sinusoidal_table(2, 4)
@@ -576,8 +765,7 @@ class TestBPEHelpers(unittest.TestCase):
         token_ids = [0, 1, 2, 3]
         positions = build_sinusoidal_table(3, 8)
         epsilon = 1e-3
-        learning_rate = 1e-3
-
+        _, gradients = _compute_gradients(token_ids, parameters, positions)
         for name in (
             "block_0_wQ",
             "block_0_wK",
@@ -598,17 +786,9 @@ class TestBPEHelpers(unittest.TestCase):
                 - evaluate_loss(token_ids, minus_parameters, positions)
             ) / (2 * epsilon)
 
-            updated_parameters = {
-                key: value.copy() for key, value in parameters.items()
-            }
-            train_step(
-                token_ids, updated_parameters, positions, learning_rate
+            self.assertAlmostEqual(
+                gradients[name][index], numerical_gradient, delta=5e-5
             )
-            gradient = (
-                parameters[name][index] - updated_parameters[name][index]
-            ) / learning_rate
-
-            self.assertAlmostEqual(gradient, numerical_gradient, delta=5e-5)
 
     def test_prediction_runs_through_all_transformer_blocks(self):
         parameters = initialize_parameters(vocab_size=7, d_model=8, seed=3)
@@ -623,10 +803,15 @@ class TestBPEHelpers(unittest.TestCase):
         parameters = initialize_parameters(vocab_size=5, d_model=4, seed=3)
         positions = build_sinusoidal_table(2, 4)
         token_ids = [0, 1, 2]
+        optimizer_state = initialize_adam_state(parameters)
 
-        loss_before = train_step(token_ids, parameters, positions, learning_rate=0.0)
-        train_step(token_ids, parameters, positions, learning_rate=0.001)
-        loss_after = train_step(token_ids, parameters, positions, learning_rate=0.0)
+        loss_before = train_step(
+            token_ids, parameters, positions, 0.0, optimizer_state=optimizer_state
+        )
+        train_step(token_ids, parameters, positions, 0.001, optimizer_state=optimizer_state)
+        loss_after = train_step(
+            token_ids, parameters, positions, 0.0, optimizer_state=optimizer_state
+        )
 
         self.assertLess(loss_after, loss_before)
 
