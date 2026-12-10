@@ -8,10 +8,10 @@ import tempfile
 import numpy as np
 
 from .constants import TOKENIZATION_CACHE_VERSION, TOKENIZATION_CHECKPOINT_INTERVAL, WORD_TOKEN_CACHE_VERSION
-from .tokenizer import BPETokenizer, _ascii_only
+from .tokenizer import BPETokenizer, ascii_only
 
 
-def _iter_training_text():
+def iter_training_text():
     """Yield streamed Wikipedia articles for BPE tokenization."""
     from datasets import load_dataset
 
@@ -25,7 +25,7 @@ def _iter_training_text():
         cache_dir=str(output_path),
     )
     for article in dataset:
-        text = _ascii_only(article.get("text", "") or "")
+        text = ascii_only(article.get("text", "") or "")
         if text:
             yield text
 
@@ -36,7 +36,7 @@ def _sha256_file(file_path):
             digest.update(chunk)
     return digest.hexdigest()
 
-def _get_git_metadata():
+def get_git_metadata():
     repository_dir = Path(__file__).resolve().parents[2]
     revision = subprocess.run(
         ["git", "rev-parse", "HEAD"],
@@ -107,7 +107,7 @@ def _save_word_cache(cache_path, vocabulary_sha256, words):
         if temporary_path is not None and temporary_path.exists():
             temporary_path.unlink()
 
-def _load_or_create_token_cache(
+def load_or_create_token_cache(
     vocabulary_file,
     vocabulary,
     max_tokens,
@@ -158,7 +158,7 @@ def _load_or_create_token_cache(
         print(f"Word cache not found: {word_cache_path}; starting empty.")
     token_ids = []
     next_cache_checkpoint = TOKENIZATION_CHECKPOINT_INTERVAL
-    for text in _iter_training_text():
+    for text in iter_training_text():
         token_ids.extend(tokenizer.encode(text, word_cache=word_cache))
         if len(token_ids) >= max_tokens:
             token_ids = token_ids[:max_tokens]

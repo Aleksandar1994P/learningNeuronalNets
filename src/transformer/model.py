@@ -67,11 +67,14 @@ def initialize_parameters(vocab_size, d_model=128, seed=None):
     ffn_dim = 4 * d_model
 
     def weight(shape, fan_in, fan_out):
-        scale = np.sqrt(2.0 / (fan_in + fan_out))
-        return rng.normal(0.0, scale, shape).astype(np.float32)
+        scale = np.float32(np.sqrt(2.0 / (fan_in + fan_out)))
+        return rng.standard_normal(shape, dtype=np.float32) * scale
 
     parameters = {
-        "embedding": rng.normal(0.0, 0.02, (vocab_size, d_model)).astype(np.float32),
+        "embedding": (
+            rng.standard_normal((vocab_size, d_model), dtype=np.float32)
+            * np.float32(0.02)
+        ),
         "w_out": weight((d_model, vocab_size), d_model, vocab_size),
     }
     for block_index in range(NUM_TRANSFORMER_BLOCKS):
@@ -98,6 +101,7 @@ def _run_transformer_blocks(inputs, parameters):
     if d_model % NUM_ATTENTION_HEADS != 0:
         raise ValueError("d_model must be divisible by the number of attention heads.")
     head_dim = d_model // NUM_ATTENTION_HEADS
+    attention_scale = np.float32(1.0 / np.sqrt(head_dim))
     causal_mask = xp.tril(
         xp.ones((len(inputs), len(inputs)), dtype=bool)
     )[None, :, :]
@@ -118,7 +122,7 @@ def _run_transformer_blocks(inputs, parameters):
         V = (block_input @ parameters[f"{prefix}wV"]).reshape(
             -1, NUM_ATTENTION_HEADS, head_dim
         ).transpose(1, 0, 2)
-        scores = Q @ K.transpose(0, 2, 1) / xp.sqrt(head_dim)
+        scores = (Q @ K.transpose(0, 2, 1)) * attention_scale
         weights = softmax(xp.where(causal_mask, scores, -xp.inf), axis=-1)
         head_outputs = weights @ V
         concatenated_heads = head_outputs.transpose(1, 0, 2).reshape(-1, d_model)
@@ -155,7 +159,7 @@ def _run_transformer_blocks(inputs, parameters):
 
     return x, block_caches
 
-def _forward_pass(token_ids, parameters, pos_embedding_table):
+def forward_pass(token_ids, parameters, pos_embedding_table):
     xp = cp.get_array_module(parameters["embedding"])
     token_ids = xp.asarray(token_ids, dtype=xp.int64)
     if token_ids.ndim != 1 or len(token_ids) < 2:
@@ -185,16 +189,17 @@ def _forward_pass(token_ids, parameters, pos_embedding_table):
 
 def evaluate_loss(token_ids, parameters, pos_embedding_table):
     """Compute causal next-token loss without updating model parameters."""
-    forward = _forward_pass(token_ids, parameters, pos_embedding_table)
+    forward = forward_pass(token_ids, parameters, pos_embedding_table)
     error = forward["error"]
     return float(error.item()) if forward["xp"] is cp else float(error)
 
-def _compute_gradients(token_ids, parameters, pos_embedding_table):
+def compute_gradients(token_ids, parameters, pos_embedding_table):
     """Run a forward/backward pass and return the loss and parameter gradients."""
-    forward = _forward_pass(token_ids, parameters, pos_embedding_table)
+    forward = forward_pass(token_ids, parameters, pos_embedding_table)
     xp = forward["xp"]
     d_model = parameters["embedding"].shape[1]
     head_dim = d_model // NUM_ATTENTION_HEADS
+    attention_scale = np.float32(1.0 / np.sqrt(head_dim))
     input_ids = forward["input_ids"]
     target_ids = forward["target_ids"]
     x = forward["x"]
@@ -254,8 +259,8 @@ def _compute_gradients(token_ids, parameters, pos_embedding_table):
         d_weights = d_head_outputs @ V.transpose(0, 2, 1)
         d_scores = softmax_backward(weights, d_weights, axis=-1)
         d_scores = xp.where(cache["causal_mask"], d_scores, 0.0)
-        dQ_heads = d_scores @ K / xp.sqrt(head_dim)
-        dK_heads = d_scores.transpose(0, 2, 1) @ Q / xp.sqrt(head_dim)
+        dQ_heads = (d_scores @ K) * attention_scale
+        dK_heads = (d_scores.transpose(0, 2, 1) @ Q) * attention_scale
         dQ = dQ_heads.transpose(1, 0, 2).reshape(-1, d_model)
         dK = dK_heads.transpose(1, 0, 2).reshape(-1, d_model)
         dV = dV_heads.transpose(1, 0, 2).reshape(-1, d_model)
@@ -273,7 +278,7 @@ def _compute_gradients(token_ids, parameters, pos_embedding_table):
 
     return float(error.item()) if xp is cp else float(error), gradients
 
-def _predict_next_token_id(token_ids, parameters, pos_embedding_table):
+def predict_next_token_id(token_ids, parameters, pos_embedding_table):
     """Return the greedy next-token prediction for an encoded context."""
     xp = cp.get_array_module(parameters["embedding"])
     token_ids = xp.asarray(token_ids, dtype=xp.int64)
@@ -302,7 +307,7 @@ def generate_continuation(text, vocabulary, parameters, sequence_length=32, max_
     pos_embedding_table = xp.asarray(build_sinusoidal_table(sequence_length, d_model))
     generated_token_ids = []
     for _ in range(max_new_tokens):
-        next_token_id = _predict_next_token_id(
+        next_token_id = predict_next_token_id(
             token_ids, parameters, pos_embedding_table
         )
         generated_token_ids.append(next_token_id)

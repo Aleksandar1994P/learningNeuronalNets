@@ -1,6 +1,6 @@
 from .backend import cp
 from .constants import ADAM_BETA1, ADAM_BETA2, ADAM_EPSILON
-from .model import _compute_gradients
+from .model import compute_gradients
 
 
 def initialize_adam_state(parameters):
@@ -21,10 +21,23 @@ def train_step(
     parameters,
     pos_embedding_table,
     learning_rate,
+):
+    """Run one plain gradient-descent step and update parameters."""
+    loss, gradients = compute_gradients(token_ids, parameters, pos_embedding_table)
+    for name, gradient in gradients.items():
+        parameters[name] -= learning_rate * gradient
+    return loss
+
+
+def adam_train_step(
+    token_ids,
+    parameters,
+    pos_embedding_table,
+    learning_rate,
     optimizer_state=None,
 ):
-    """Run one training step and update parameters with Adam."""
-    loss, gradients = _compute_gradients(token_ids, parameters, pos_embedding_table)
+    """Run one Adam step, retaining optimizer moments between calls."""
+    loss, gradients = compute_gradients(token_ids, parameters, pos_embedding_table)
     if optimizer_state is None:
         optimizer_state = initialize_adam_state(parameters)
 

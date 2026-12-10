@@ -3,6 +3,18 @@ from pathlib import Path
 from .backend import cp, np
 
 
+def get_latest_checkpoint_path(run_dir):
+    if run_dir is None:
+        raise ValueError("run_dir must not be None.")
+    return Path(run_dir) / "latest_checkpoint.npz"
+
+
+def get_best_checkpoint_path(run_dir, epoch):
+    if run_dir is None:
+        raise ValueError("run_dir must not be None.")
+    return Path(run_dir) / f"best_checkpoint_epoch_{epoch}.npz"
+
+
 def save_checkpoint(checkpoint_file, parameters):
     """Save model parameters to a compressed NumPy checkpoint."""
     if checkpoint_file is None:

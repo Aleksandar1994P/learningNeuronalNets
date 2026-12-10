@@ -3,7 +3,7 @@ import json
 from pathlib import Path
 import re
 
-def _ascii_only(text):
+def ascii_only(text):
 	"""Keep only extended ASCII characters (0-255) and remove everything else."""
 	if not isinstance(text, str):
 		text = str(text)
