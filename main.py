@@ -26,7 +26,7 @@ from src.transformer.model import (
     generate_continuation,
     initialize_parameters,
 )
-from src.transformer.optimizer import train_step
+from src.transformer.optimizer import adam_train_step, initialize_adam_state
 from src.transformer.tokenizer import load_vocabulary
 from src.transformer.training_logger import TrainingLogger
 
@@ -133,7 +133,7 @@ def _setup_training_run(
         "num_transformer_blocks": NUM_TRANSFORMER_BLOCKS,
         "num_attention_heads": NUM_ATTENTION_HEADS,
         "tokenization_checkpoint_interval": TOKENIZATION_CHECKPOINT_INTERVAL,
-        "optimizer": "Gradient Descent",
+        "optimizer": "Adam",
         "seed": seed,
         "validation_fraction": validation_fraction,
         "input_checkpoint_file": (
@@ -258,17 +258,19 @@ def train_model(
     batch_starts = range(0, len(training_token_ids) - 1, sequence_length)
     steps_per_epoch = len(batch_starts)
     total_steps = steps_per_epoch * epochs
+    optimizer_state = initialize_adam_state(parameters)
     for epoch in range(epochs):
         _print_epoch_start(epoch, epochs)
         epoch_losses = []
         for step_index, start in enumerate(batch_starts, start=1):
             batch_token_ids = training_token_ids[start:start + sequence_length + 1]
             if len(batch_token_ids) >= 2:
-                loss = train_step(
+                loss = adam_train_step(
                     batch_token_ids,
                     parameters,
                     pos_embedding_table,
                     learning_rate,
+                    optimizer_state=optimizer_state,
                 )
                 losses.append(loss)
                 epoch_losses.append(loss)
@@ -355,6 +357,7 @@ def main(argv=None):
     )
     parser.add_argument(
         "--input-checkpoint-file",
+        default=r"E:\huggingface\wikipedia\school_transformer_128k_adam\20261212_131912_494893\latest_checkpoint.npz",
         help="Optional checkpoint file to load as the starting model weights.",
     )
     args = parser.parse_args(argv)

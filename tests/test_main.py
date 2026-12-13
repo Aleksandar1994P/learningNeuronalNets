@@ -118,7 +118,7 @@ class TestMain(unittest.TestCase):
                 metadata["configuration"]["tokenization_checkpoint_interval"],
                 10_000_000,
             )
-            self.assertEqual(metadata["configuration"]["optimizer"], "Gradient Descent")
+            self.assertEqual(metadata["configuration"]["optimizer"], "Adam")
             self.assertEqual(len(rows), 1)
             self.assertEqual(rows[0]["epoch"], "1")
             self.assertIn("train_loss", rows[0])
@@ -164,7 +164,7 @@ class TestMain(unittest.TestCase):
             with patch(
                 "main.load_or_create_token_cache",
                 return_value=(cached_tokens, Path(temp_dir) / "token_ids.npz", None),
-            ), patch("main.train_step", return_value=0.1), redirect_stdout(output):
+            ), patch("main.adam_train_step", return_value=0.1), redirect_stdout(output):
                 training = train_model(
                     vocabulary_file=vocabulary_path,
                     max_tokens=len(cached_tokens),
@@ -231,7 +231,9 @@ class TestMain(unittest.TestCase):
         validation_call_count = [0]
         training_batches = []
 
-        def fake_train_step(token_ids, parameters, positions, learning_rate):
+        def fake_adam_train_step(
+            token_ids, parameters, positions, learning_rate, optimizer_state
+        ):
             training_batches.append(token_ids)
             parameters["block_0_b2"][0] += 1
             return 5.0
@@ -264,7 +266,7 @@ class TestMain(unittest.TestCase):
             starting_parameters["block_0_b2"][0] = 10.0
             save_checkpoint(input_checkpoint_path, starting_parameters)
 
-            with patch("main.train_step", side_effect=fake_train_step), patch(
+            with patch("main.adam_train_step", side_effect=fake_adam_train_step), patch(
                 "main.evaluate_loss", side_effect=fake_evaluate_loss
             ), patch(
                 "src.transformer.cache.iter_training_text",
